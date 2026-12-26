@@ -100,6 +100,19 @@ freecdsets(Cdset p)
     Cdstr s, sn;
     Cdrun r, rn;
 
+    /*
+     * AOK: the runs are one list for all the sets, not one for each.  They
+     * were freed in the loop below, so with two sets a list that had not been
+     * read to its end (a completion interrupted between compdescribe -I and
+     * the last -g) was freed twice.  That is an abort, and here it takes the
+     * whole app with it.
+     */
+    for (r = cd_state.runs; r; r = rn) {
+	rn = r->next;
+	zfree(r, sizeof(*r));
+    }
+    cd_state.runs = NULL;
+
     for (; p; p = n) {
 	n = p->next;
 	if (p->opts)
@@ -112,10 +125,6 @@ freecdsets(Cdset p)
             if (s->match != s->str)
                 zsfree(s->match);
             zfree(s, sizeof(*s));
-        }
-        for (r = cd_state.runs; r; r = rn) {
-            rn = r->next;
-            zfree(r, sizeof(*r));
         }
 	zfree(p, sizeof(*p));
     }
