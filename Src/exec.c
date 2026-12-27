@@ -4798,8 +4798,25 @@ execcmd_exec(Estate state, Execcmd_params eparams,
     /* We are done with redirection.  close the mnodes, *
      * spawning tee/cat processes as necessary.         */
     for (i = 0; i < 10; i++)
-	if (mfds[i] && mfds[i]->ct >= 2)
+	if (mfds[i] && mfds[i]->ct >= 2) {
 	    closemn(mfds, i, REDIR_CLOSE);
+	    aok_relaunch_cmd |= 2;
+	}
+
+    /* AOK: a forked child keeps no copy of what it redirects, having nothing
+     * to put back before it exits (addfd). Nor has the shell that was
+     * re-launched for this one command, and there the copy did harm: `f > log
+     * &` held the stdout it had been given until f was done, and the ssh
+     * session or $( ) reading it waited. With a multio it is kept: putting it
+     * back is what ends the pump's input, and this shell waits for the pump
+     * where a forked child just exits. */
+    if (aok_relaunch_cmd == 1 && !nullexec)
+	for (i = 0; i < 10; i++)
+	    if (save[i] != -2) {
+		if (save[i] >= 0)
+		    zclose(save[i]);
+		save[i] = -2;
+	    }
 
     if (nullexec) {
 	/*

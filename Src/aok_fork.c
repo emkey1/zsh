@@ -2439,7 +2439,12 @@ static char **aok_relaunch_env(int state_fd, zlong subshell, int flags,
 	    vec[j++] = ztrdup(AOK_VAR_HISTFILE "=");
 	}
     }
-    sprintf(buf, "%s=%d", AOK_VAR_FD, state_fd);
+    /* With the coprocess's two ends, which the child has under the same numbers
+     * and is not told of otherwise: `( print -p x )` said "no coprocess" and
+     * `cat file >&p`, a command the child runs, "bad file descriptor". The
+     * coprocess itself is told too, so that a command it is closes them as any
+     * other does (execcmd_exec), and sees the end of its input. */
+    sprintf(buf, "%s=%d/%d/%d", AOK_VAR_FD, state_fd, coprocin, coprocout);
     vec[j++] = ztrdup(buf);
     /* `$$` and the pid of the task doing the spawning, which the child checks
      * against its own getppid(). See aok_child_init. */
@@ -2704,6 +2709,25 @@ pid_t aok_spawn_subshell(char *cmdtext, struct aok_spawn *sp)
     for (i = 0; i < sp->nclose; i++)
 	if (sp->close_fds[i] >= 0 && sp->close_fds[i] != statepipe[0])
 	    posix_spawn_file_actions_addclose(&fa, sp->close_fds[i]);
+    /* And the descriptors that are this shell's own: the script, the terminal,
+     * what `f > log` put aside for as long as f runs. A forked child closes
+     * them on its way to an exec (closem in entersubsh and execute); they are
+     * not close-on-exec, and the re-launched shell never learns the numbers, so
+     * it passed them on. `f() { daemon & }; f > log` left the daemon holding
+     * the shell's own stdout, and an ssh session or a $( ) waited for it to
+     * end. Not a process substitution's: the command is given that by name. */
+    for (i = 10; i <= max_zsh_fd; i++) {
+	int type = fdtable[i] & FDT_TYPE_MASK, j;
+
+	if ((type != FDT_INTERNAL && type != FDT_XTRACE) ||
+	    i == statepipe[0] || i == statepipe[1] ||
+	    i == sp->in_fd || i == sp->out_fd)
+	    continue;
+	for (j = 0; j < sp->nclose && sp->close_fds[j] != i; j++)
+	    ;
+	if (j == sp->nclose)
+	    posix_spawn_file_actions_addclose(&fa, i);
+    }
 
     /* The process group, and the job-control dispositions.
      *
@@ -3222,6 +3246,16 @@ void aok_child_init(void)
 	return;
     }
     v = strtol(fdstr, &end, 10);
+    /* (A checkpoint's shell is given the state alone: kernel/zsh_glue.c.) */
+    if (*end == '/' && v >= 0) {
+	int in = -1, out = -1;
+
+	if (sscanf(end, "/%d/%d", &in, &out) == 2) {
+	    coprocin = in;
+	    coprocout = out;
+	}
+	end += strlen(end);
+    }
     if (*end != '\0' || v < 0) {
 	zsfree(fdstr);
 	aok_relaunch_incmd = incmd;
