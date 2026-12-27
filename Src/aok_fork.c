@@ -2409,6 +2409,7 @@ static char **aok_relaunch_env(int state_fd, zlong subshell, int flags,
     char **src, **vec;
     size_t n, i, j;
     char buf[128];
+    struct stat st;
 
     src = environ;
     for (n = 0; src && src[n]; n++)
@@ -2446,10 +2447,12 @@ static char **aok_relaunch_env(int state_fd, zlong subshell, int flags,
      * other does (execcmd_exec), and sees the end of its input. */
     sprintf(buf, "%s=%d/%d/%d", AOK_VAR_FD, state_fd, coprocin, coprocout);
     vec[j++] = ztrdup(buf);
-    /* `$$` and the pid of the task doing the spawning, which the child checks
-     * against its own getppid(). See aok_child_init. */
-    sprintf(buf, "%s=%lld/%lld", AOK_VAR_DOLLAR, (long long) mypid,
-	    (long long) getpid());
+    /* `$$`, the pid of the task doing the spawning, and which pipe the state is
+     * in: the child checks that it is the one meant. See aok_adopt_dollar. */
+    if (fstat(state_fd, &st) != 0)
+	st.st_ino = 0;
+    sprintf(buf, "%s=%lld/%lld/%llu", AOK_VAR_DOLLAR, (long long) mypid,
+	    (long long) getpid(), (unsigned long long) st.st_ino);
     vec[j++] = ztrdup(buf);
     sprintf(buf, "%s=%lld", AOK_VAR_LASTVAL, (long long) lastval);
     vec[j++] = ztrdup(buf);
@@ -2888,6 +2891,22 @@ pid_t aok_spawn_subshell(char *cmdtext, struct aok_spawn *sp)
 
 /* ------------------------------------------------------------------ child side */
 
+/* Whether AOK_VAR_FD names pipe number INO here. */
+static int aok_state_pipe_is(unsigned long long ino)
+{
+    char *raw = getsparam(AOK_VAR_FD), *end;
+    struct stat st;
+    long fd;
+
+    if (!raw || !ino)
+	return 0;
+    fd = strtol(raw, &end, 10);
+    if (end == raw || fd < 0 || fd > INT_MAX)
+	return 0;
+    return fstat((int) fd, &st) == 0 && S_ISFIFO(st.st_mode) &&
+	(unsigned long long) st.st_ino == ino;
+}
+
 /* `$$` in a re-launched child is the PARENT's, and it has to be, because the
  * `file-$$` idiom is everywhere: without it `mkfifo /tmp/f-$$; cmd >/tmp/f-$$ &`
  * deadlocks on a FIFO nobody will ever open. bash's port found this through its
@@ -2900,6 +2919,13 @@ pid_t aok_spawn_subshell(char *cmdtext, struct aok_spawn *sp)
  * against getppid() so that a value which leaked into some unrelated program's
  * environment cannot be adopted by a fresh top-level shell that program runs.
  *
+ * getppid() alone was wrong of a job whose shell has already ended, which is
+ * any `cmd &` at the end of a script: its parent is init by the time it looks,
+ * so it took none of this, and `$$`, `$!`, `$PPID`, $ZSH_SUBSHELL and what a
+ * job ignores were all a fresh shell's. So the pipe with the state in it is
+ * proof as well. It is made for the one child, which closes it once it is read,
+ * so nothing else has that pipe under that number.
+ *
  * The variable is removed from this shell's parameter table either way, so it
  * cannot reach anything this shell runs and cannot be emitted into the state
  * this shell hands to ITS children -- aok_relaunch_env puts a fresh one in, so
@@ -2909,6 +2935,7 @@ static int aok_adopt_dollar(void)
 {
     char *raw, *value, *end;
     long long dollar, spawner;
+    unsigned long long ino;
     int adopted = 0;
 
     raw = getsparam(AOK_VAR_DOLLAR);
@@ -2924,11 +2951,16 @@ static int aok_adopt_dollar(void)
     raw = end + 1;
     errno = 0;
     spawner = strtoll(raw, &end, 10);
+    if (end == raw || *end != '/' || errno != 0)
+	goto done;
+    raw = end + 1;
+    errno = 0;
+    ino = strtoull(raw, &end, 10);
     if (end == raw || *end != '\0' || errno != 0)
 	goto done;
     if (dollar <= 0 || spawner <= 0)
 	goto done;
-    if ((pid_t) spawner != getppid())
+    if ((pid_t) spawner != getppid() && !aok_state_pipe_is(ino))
 	goto done;
     mypid = (zlong) dollar;
     adopted = 1;
