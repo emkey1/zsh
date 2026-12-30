@@ -12,6 +12,10 @@
     split(sigtail, tmp)
     signam = substr(tmp[1], 4, 20)
     signum = tmp[2]
+    # AOK: Linux has neither of these, and Darwin has neither STKFLT nor PWR.
+    # AOK-Workstation's native library pairs them (kernel/native_libc/files.inc).
+    if (signam == "EMT")   signam = "STKFLT"
+    if (signam == "INFO")  signam = "PWR"
     if (signam == "CHLD" && sig[signum] == "CLD")  sig[signum] = ""
     if (signam == "POLL" && sig[signum] == "IO")   sig[signum] = ""
     if (signam == "ABRT" && sig[signum] == "IOT")  sig[signum] = ""

@@ -92,6 +92,8 @@
 #define AOK_VAR_FD       "AOK_ZSH_STATE_FD"
 #define AOK_VAR_DOLLAR   "AOK_ZSH_DOLLAR"
 #define AOK_VAR_LASTVAL  "AOK_ZSH_LASTVAL"
+/* This shell was started as sh or ksh: see aok_sh_params, params.c. */
+#define AOK_VAR_SH       "AOK_ZSH_SH"
 #define AOK_VAR_INHERIT  "AOK_ZSH_INHERIT"
 #define AOK_VAR_HISTFILE "AOK_ZSH_HISTFILE"
 
@@ -538,7 +540,7 @@ static const char aok_state_script[] =
 "  local __aok_k __aok_v __aok_a __aok_b\n"
 "  local -a __aok_ro __aok_fn __aok_pv __aok_hv __aok_out\n"
 "  local -a __aok_sp __aok_pk __aok_dflt\n"
-"  local -i __aok_keeppar=0\n"
+"  local -i __aok_keeppar=0 __aok_sh=0\n"
 /* Rule (12): the module list is read BEFORE zsh/parameter is loaded, and
  * zsh/parameter is unloaded again if this shell did not already have it.
  * Serialising a shell must not change it, and this line is where it changed:
@@ -549,6 +551,10 @@ static const char aok_state_script[] =
 "  zmodload -L\n"
 "  zmodload -e zsh/parameter && __aok_keeppar=1\n"
 "  zmodload -i zsh/parameter 2>/dev/null\n"
+/* A shell started as sh or ksh has no `path', `argv' or `status' of zsh's, and
+ * never gets them (aok_sh_params, params.c): there they are the script's own
+ * variables. ARGC tells, because it is readonly where it is zsh's. */
+"  [[ ${parameters[ARGC]-} == *special* ]] || __aok_sh=1\n"
 
 /* $functions[k] is not a lookup, it is getpermtext() rendering the whole
  * function body afresh on every reference -- so with compinit loaded and 971
@@ -589,7 +595,7 @@ static const char aok_state_script[] =
 "  for __aok_k in \"${(@k)parameters}\"; do\n"
 "    __aok_a=$parameters[$__aok_k]\n"
 "    [[ $__aok_a == *special* ]] && continue\n"
-"    case $__aok_k in (__aok_*|AOK_ZSH_*|argv|status) continue ;; esac\n"
+"    case $__aok_sh$__aok_k in (?__aok_*|?AOK_ZSH_*|0argv|0status) continue ;; esac\n"
 "    [[ $__aok_a == *hideval* ]] && __aok_hv+=( $__aok_k )\n"
 "    [[ $__aok_a == *float* ]] && continue\n"
 "    if [[ $__aok_a == *readonly* ]]; then __aok_ro+=( $__aok_k )\n"
@@ -632,8 +638,14 @@ static const char aok_state_script[] =
 "  __aok_sp=( IFS WORDCHARS KEYBOARD_HACK histchars SHLVL POSTEDIT HISTSIZE \\\n"
 "      SAVEHIST FUNCNEST LINES COLUMNS ZLE_RPROMPT_INDENT OPTARG \\\n"
 "      TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT \\\n"
-"      NULLCMD READNULLCMD WATCH watch PS1 PS2 PS3 PS4 RPS1 RPS2 SPROMPT \\\n"
-"      path cdpath fpath manpath mailpath psvar fignore module_path )\n"
+"      NULLCMD READNULLCMD WATCH watch PS1 PS2 PS3 PS4 RPS1 RPS2 SPROMPT )\n"
+/* In a sh there is only the one half. Told to `unset path', its child took PATH
+ * with it, and found no command by name (2026-12-30). */
+"  if (( __aok_sh )); then\n"
+"    __aok_sp+=( PATH CDPATH FPATH MAILPATH PSVAR FIGNORE MODULE_PATH )\n"
+"  else\n"
+"    __aok_sp+=( path cdpath fpath manpath mailpath psvar fignore module_path )\n"
+"  fi\n"
 "  __aok_pk=( \"${(@k)parameters}\" )\n"
 "  __aok_pv+=( ${__aok_sp:*__aok_pk} )\n"
 /* A special the parent UNSET is not in $parameters at all -- there is nothing
@@ -646,7 +658,8 @@ static const char aok_state_script[] =
 "  __aok_dflt=( POSTEDIT ZLE_RPROMPT_INDENT WATCH watch RPS1 RPS2 )\n"
 "  __aok_out+=( ${${${__aok_sp:|__aok_pk}:|__aok_dflt}/#/unset -- } )\n"
 "  __aok_out+=( \"dirstack=( ${(j: :)${(@q-)dirstack}} )\" )\n"
-"  __aok_out+=( \"argv=( ${(j: :)${(q-)@}} )\" )\n"
+/* `set', because `argv' is an ordinary array in a sh. */
+"  __aok_out+=( \"set -- ${(j: :)${(q-)@}}\" )\n"
 "  print -rl -- \"${(@)__aok_out}\"\n"
 "  (( $#__aok_hv )) && typeset -g +H -- \"${(@)__aok_hv}\" 2>/dev/null\n"
 "  (( $#__aok_pv )) && typeset -p -- \"${(@)__aok_pv}\"\n"
@@ -1107,7 +1120,7 @@ static __thread int aok_sourcing_state = 0;
 static const char *const aok_script_words[] = {
     "emulate", "setopt", "local", "typeset", "zmodload", "print",
     "functions", "alias", "zstyle", "hash", "continue", "return", "zle",
-    "builtin", "unsetopt", "unset", "trap", "autoload", "disable", "bindkey",
+    "builtin", "unsetopt", "unset", "set", "trap", "autoload", "disable", "bindkey",
     NULL
 };
 
@@ -2414,7 +2427,7 @@ static char **aok_relaunch_env(int state_fd, zlong subshell, int flags,
     src = environ;
     for (n = 0; src && src[n]; n++)
 	;
-    vec = (char **) zalloc((n + 6) * sizeof(char *));
+    vec = (char **) zalloc((n + 7) * sizeof(char *));
     if (!vec)
 	return NULL;
 
@@ -2423,10 +2436,17 @@ static char **aok_relaunch_env(int state_fd, zlong subshell, int flags,
 	    !strncmp(src[i], AOK_VAR_DOLLAR "=", sizeof(AOK_VAR_DOLLAR)) ||
 	    !strncmp(src[i], AOK_VAR_LASTVAL "=", sizeof(AOK_VAR_LASTVAL)) ||
 	    !strncmp(src[i], AOK_VAR_HISTFILE "=", sizeof(AOK_VAR_HISTFILE)) ||
+	    !strncmp(src[i], AOK_VAR_SH "=", sizeof(AOK_VAR_SH)) ||
 	    !strncmp(src[i], AOK_VAR_INHERIT "=", sizeof(AOK_VAR_INHERIT)))
 	    continue;
 	vec[j++] = src[i];
     }
+    /* Not one of AOK_VAR_INHERIT's bits: those are for the child this shell
+     * starts and no other, and a child that a checkpoint brings back has its
+     * environment and is not that. A literal, so not one of the five that
+     * aok_relaunch_env_free frees. */
+    if (aok_sh_params)
+	vec[j++] = AOK_VAR_SH "=1";
     /* Always present, empty when this shell has no history, so that
      * aok_relaunch_env_free can go on finding its own entries by counting back
      * from the end of the vector. */
@@ -3229,6 +3249,11 @@ void aok_child_init(void)
     long v;
     enum source_return ret = SOURCE_OK;
 
+    /* Before the state, which is written for the parameters this shell has. */
+    if (getsparam(AOK_VAR_SH)) {
+	unsetparam(AOK_VAR_SH);
+	aok_become_sh_params();
+    }
     pipes = aok_adopt_inherit(aok_adopt_dollar());
 
     /* AOK_SUB_INCMD is about the command this shell was LAUNCHED to run, and

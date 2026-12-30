@@ -32,6 +32,20 @@
 #endif
 
 #define SIGZERR   (SIGCOUNT+1)
+
+/*
+ * AOK: the numbers a person sees and types are Linux's -- $? of a child that
+ * was killed, `kill -19', `trap ... 10', $signals, what a TRAP function is told
+ * -- and the constants zsh is compiled with are the host's. SIGTONUM is the way
+ * out and NUMTOSIG the way in (kernel/native_libc.h).
+ */
+#ifdef NLIBC_SIGNAL_NUMBERS
+# define SIGTONUM(x) ((x) > SIGCOUNT ? (x) : nlibc_signal_number(x))
+# define NUMTOSIG(x) ((x) > SIGCOUNT ? (x) : nlibc_signal_from_number(x))
+#else
+# define SIGTONUM(x) (x)
+# define NUMTOSIG(x) (x)
+#endif
 #define SIGDEBUG  (SIGCOUNT+2)
 #define VSIGCOUNT (SIGCOUNT+3)
 #if defined(SIGRTMIN) && defined(SIGRTMAX)

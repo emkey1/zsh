@@ -313,7 +313,7 @@ wait_for_processes(void)
 	    if (pid == *procsubpid) {
 		*procsubpid = 0;
 		if (WIFSIGNALED(status))
-		    *procsubval = (0200 | WTERMSIG(status));
+		    *procsubval = (0200 | SIGTONUM(WTERMSIG(status)));
 		else
 		    *procsubval = WEXITSTATUS(status);
 		use_cmdoutval = 1;
@@ -1165,7 +1165,7 @@ dotrapargs(int sig, int *sigtr, void *sigfn)
 	    sprintf(name, "TRAP%s", sigs[sig]);
 	}
 	zaddlinknode(args, name);
-	sprintf(num, "%d", sig);
+	sprintf(num, "%d", SIGTONUM(sig));
 	zaddlinknode(args, num);
 
 	trap_return = -1;	/* incremented by doshfunc */

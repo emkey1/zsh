@@ -2202,7 +2202,7 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 		if (list_pipe_child &&
 		    jn->stat & STAT_DONE &&
 		    lastval2 & 0200)
-		    killpg(mypgrp, lastval2 & ~0200);
+		    killpg(mypgrp, NUMTOSIG(lastval2 & ~0200));
 		if (!list_pipe_child && !lpforked && !subsh && jobbing &&
 		    (list_pipe || last1 || pline_level) &&
 		    ((jn->stat & STAT_STOPPED) ||
@@ -2320,7 +2320,7 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 		deletejob(jn, 0);
 		jn = jobtab + pj;
 		if (jn->gleader)
-		    killjb(jn, lastval & ~0200);
+		    killjb(jn, NUMTOSIG(lastval & ~0200));
 	    }
 	    if (list_pipe_child ||
 		((jn->stat & STAT_DONE) &&
@@ -5702,7 +5702,7 @@ getoutput(char *cmd, int qt)
 
 	    if (waitpid(pid, &status, 0) == pid)
 		cmdoutval = WIFSIGNALED(status)
-		    ? (0200 | WTERMSIG(status)) : WEXITSTATUS(status);
+		    ? (0200 | SIGTONUM(WTERMSIG(status))) : WEXITSTATUS(status);
 	    cmdoutpid = 0;
 	}
 	child_unblock();

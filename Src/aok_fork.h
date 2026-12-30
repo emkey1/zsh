@@ -56,6 +56,10 @@ struct aok_spawn {
     int subsh_counted;
 };
 
+/* params.c: this shell's parameters are a sh's or ksh's, and making them so. */
+extern __thread int aok_sh_params;
+void aok_become_sh_params(void);
+
 void aok_spawn_init(struct aok_spawn *sp);
 void aok_spawn_close(struct aok_spawn *sp, int fd);
 pid_t aok_spawn_subshell(char *cmdtext, struct aok_spawn *sp);

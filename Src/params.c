@@ -876,6 +876,40 @@ static int dontimport(int flags)
     return 0;
 }
 
+/* AOK: this shell has the parameters of a sh or ksh, which are fewer: no `path'
+ * tied to PATH, no `argv', `status' or `PROMPT', all of them ordinary names. It
+ * is settled at the start and `emulate' does not change it. A re-launched
+ * subshell is always started as zsh, and is told (aok_child_init). */
+__thread int aok_sh_params;
+
+/* ... and this is what it does then, before it reads its parent's state. The
+ * names go and the values stay: `path' and PATH are one array. */
+void
+aok_become_sh_params(void)
+{
+    Param ip = special_params, pm;
+
+    if (aok_sh_params)
+	return;
+    aok_sh_params = 1;
+    /* PATH and the others that both have, with what the environment gave them */
+    for (ip = special_params_sh; ip->node.nam; ip++) {
+	pm = (Param) paramtab->removenode(paramtab, ip->node.nam);
+	if (pm) {
+	    ip->node.flags |= pm->node.flags & (PM_EXPORTED|PM_UNSET);
+	    ip->env = pm->env;
+	}
+	paramtab->addnode(paramtab, ztrdup(ip->node.nam), ip);
+    }
+    for (ip = special_params; ip->node.nam; ip++)
+	;
+    while ((++ip)->node.nam) {
+	pm = (Param) paramtab->getnode2(paramtab, ip->node.nam);
+	if (pm == ip)
+	    paramtab->removenode(paramtab, ip->node.nam);
+    }
+}
+
 /* Set up parameter hash table.  This will add predefined  *
  * parameter entries as well as setting up parameter table *
  * entries for environment variables we inherit.           */
@@ -906,6 +940,7 @@ createparamtable(void)
     for (ip = special_params; ip->node.nam; ip++)
 	paramtab->addnode(paramtab, ztrdup(ip->node.nam), ip);
     if (EMULATION(EMULATE_SH|EMULATE_KSH)) {
+	aok_sh_params = 1;
 	for (ip = special_params_sh; ip->node.nam; ip++)
 	    paramtab->addnode(paramtab, ztrdup(ip->node.nam), ip);
     } else {
@@ -1053,6 +1088,11 @@ createparamtable(void)
 	    *sigptr++ = ztrdup_metafy(rtsigname(sig, 0));
     }
 #endif
+    /* AOK: $signals is read by number, and the numbers are Linux's. */
+    while (t - sigs <= SIGCOUNT) {
+	*sigptr++ = ztrdup_metafy(sigs[NUMTOSIG((int) (t - sigs))]);
+	t++;
+    }
     while ((*sigptr++ = ztrdup_metafy(*t++))) /* empty */ ;
 
     noerrs = 0;

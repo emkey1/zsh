@@ -427,9 +427,9 @@ storepipestats(Job jn, int inforeground, int fixlastval)
 
     for (p = jn->procs, i = 0; p && i < MAX_PIPESTATS; p = p->next, i++) {
 	jpipestats[i] = (WIFSIGNALED(p->status) ?
-			 0200 | WTERMSIG(p->status) :
+			 0200 | SIGTONUM(WTERMSIG(p->status)) :
 			 (WIFSTOPPED(p->status) ?
-			  0200 | WSTOPSIG(p->status) :
+			  0200 | SIGTONUM(WSTOPSIG(p->status)) :
 			  WEXITSTATUS(p->status)));
 	if (jpipestats[i])
 	    pipefail = jpipestats[i];
@@ -490,9 +490,9 @@ update_job(Job jn)
 	if (!pn->next) {
 	    /* last job in pipeline determines exit status  */
 	    val = (WIFSIGNALED(pn->status) ?
-		   0200 | WTERMSIG(pn->status) :
+		   0200 | SIGTONUM(WTERMSIG(pn->status)) :
 		   (WIFSTOPPED(pn->status) ?
-		    0200 | WSTOPSIG(pn->status) :
+		    0200 | SIGTONUM(WSTOPSIG(pn->status)) :
 		    WEXITSTATUS(pn->status)));
 	    signalled = WIFSIGNALED(pn->status);
 	}
@@ -694,7 +694,7 @@ update_bg_job(Job jn, pid_t pid, int status)
 	if (WIFEXITED(status))
 	    addbgstatus(pid, WEXITSTATUS(status));
 	else if (WIFSIGNALED(status))
-	    addbgstatus(pid, 0200 | WTERMSIG(status));
+	    addbgstatus(pid, 0200 | SIGTONUM(WTERMSIG(status)));
     }
 }
 
@@ -1694,7 +1694,7 @@ waitforpid(pid_t pid, int wait_cmd)
 	    (sigtrapped[last_signal] & ZSIG_TRAPPED)) {
 	    /* wait command interrupted, but no error: return */
 	    restore_queue_signals(q);
-	    return 128 + last_signal;
+	    return 128 + SIGTONUM(last_signal);
 	}
 	child_block();
     }
@@ -1747,7 +1747,7 @@ zwaitjob(int job, int wait_cmd)
 	    {
 		/* builtin wait interrupted by trapped signal */
 		restore_queue_signals(q);
-		return 128 + last_signal;
+		return 128 + SIGTONUM(last_signal);
 	    }
            /* Commenting this out makes ^C-ing a job started by a function
               stop the whole function again.  But I guess it will stop
@@ -2869,6 +2869,7 @@ bin_kill(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
 		zwarnnam(nam, "invalid signal number: %s", *argv);
 		return 1;
 	    }
+	    sig = NUMTOSIG(sig);
 	} else if ((*argv)[1] != '-' || (*argv)[2]) {
 	    char *signame;
 
@@ -2905,7 +2906,7 @@ bin_kill(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
 					 signame);
 				returnval++;
 			    } else
-				printf("%d\n", sig);
+				printf("%d\n", SIGTONUM(sig));
 			} else {
 			    if (*signame) {
 				signame = casemodify(*argv, CASMOD_UPPER);
@@ -2915,7 +2916,7 @@ bin_kill(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
 			    } else {
 				sig = status & ~0200;
 				if (1 <= sig && sig <= SIGCOUNT)
-				    printf("%s\n", sigs[sig]);
+				    printf("%s\n", sigs[NUMTOSIG(sig)]);
 #if defined(SIGRTMIN) && defined(SIGRTMAX)
 				else if ((signame = rtsigname(sig, 0)))
 				    printf("%s\n", signame);
@@ -2927,9 +2928,9 @@ bin_kill(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
 		    }
 		    return returnval;
 		}
-		printf("%s", sigs[1]);
+		printf("%s", sigs[NUMTOSIG(1)]);
 		for (sig = 2; sig <= SIGCOUNT; sig++)
-		    printf(" %s", sigs[sig]);
+		    printf(" %s", sigs[NUMTOSIG(sig)]);
 #if defined(SIGRTMIN) && defined(SIGRTMAX)
 		for (sig = SIGRTMIN; sig <= SIGRTMAX; sig++)
 		    printf(" %s", rtsigname(sig, 0));
@@ -2954,7 +2955,7 @@ bin_kill(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
 #endif
 			; sig++)
 		{
-		    printf("%*d %-10s%c", width, sig, sigs[sig],
+		    printf("%*d %-10s%c", width, sig, sigs[NUMTOSIG(sig)],
 			    sig % cols ? ' ' : '\n');
 		}
 #if defined(SIGRTMIN) && defined(SIGRTMAX)
@@ -2964,7 +2965,7 @@ bin_kill(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
 		}
 		printf("%*d RTMAX\n", width, sig);
 #else
-		printf("%*d %s\n", width, sig, sigs[sig]);
+		printf("%*d %s\n", width, sig, sigs[NUMTOSIG(sig)]);
 #endif
 		return 0;
 	    }
@@ -2981,6 +2982,7 @@ bin_kill(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
 		    zwarnnam(nam, "invalid signal number: %s", *argv);
 		    return 1;
 		}
+		sig = NUMTOSIG(sig);
 	    } else {
 		if (!((*argv)[1] == 's' && (*argv)[2] == '\0'))
 		    signame = *argv + 1;
@@ -3116,7 +3118,7 @@ getsigidx(const char *s)
 	|| (x >= SIGRTMIN && x <= SIGRTMAX)
 #endif
 	))
-	return SIGIDX(x);
+	return SIGIDX(NUMTOSIG(x));
 
     /* search for signal by name */
     if (!strncmp(s, "SIG", 3))
