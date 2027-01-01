@@ -5996,9 +5996,13 @@ getoutput(char *cmd, int qt)
 	{
 	    int status = 0;
 
-	    if (waitpid(pid, &status, 0) == pid)
+	    if (waitpid(pid, &status, 0) == pid) {
 		cmdoutval = WIFSIGNALED(status)
 		    ? (0200 | SIGTONUM(WTERMSIG(status))) : WEXITSTATUS(status);
+		/* As the reaper does: without it `$(exit 5)` was 0. */
+		use_cmdoutval = 1;
+		get_usage();
+	    }
 	    cmdoutpid = 0;
 	}
 	child_unblock();
