@@ -2279,9 +2279,15 @@ setup_(UNUSED(Module m))
     comprecursive = 0;
     rdstrs = NULL;
 
-    /* detect terminal color and features */
-    if (shout)
-	query_terminal();
+    /* detect terminal color and features. AOK-Workstation: where there is a
+     * terminal to answer. An interactive shell without one has stderr for
+     * shout, and waited half a second for it to say something; one that calls
+     * itself dumb would show the questions and not answer them. */
+    if (shout && SHTTY != -1) {
+	char *term = getsparam("TERM");
+	if (!term || strcmp(term, "dumb"))
+	    query_terminal();
+    }
 
     /* initialise the keymap system */
     init_keymaps();
