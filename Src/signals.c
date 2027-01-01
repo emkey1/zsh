@@ -238,6 +238,34 @@ signal_suspend(UNUSED(int sig), int wait_cmd)
 __thread int last_signal;
 
 /*
+ * The last one that was trapped, other than SIGCHLD, for the wait builtin,
+ * which it interrupts.  last_signal cannot tell: whoever sent the signal may
+ * be a job that then ends, and the SIGCHLD of that comes before we look.
+ */
+/**/
+__thread int trapped_signal;
+
+/*
+ * signal_suspend() for the wait builtin: returns the trapped signal that
+ * interrupts it, or -1.  The caller sets trapped_signal to -1 when it starts
+ * to wait.  One that arrives between there and sigsuspend() counts, so all
+ * are held off while we look.
+ */
+/**/
+int
+signal_suspend_trapped(void)
+{
+    sigset_t all, old;
+
+    sigfillset(&all);
+    old = signal_block(all);
+    if (trapped_signal < 0)
+	signal_suspend(SIGCHLD, 1);
+    signal_setmask(old);
+    return trapped_signal;
+}
+
+/*
  * Wait for any processes that have changed state.
  *
  * The main use for this is in the SIGCHLD handler.  However,
@@ -418,6 +446,8 @@ zhandler(int sig)
     sigset_t newmask, oldmask;
 
     last_signal = sig;
+    if (sig != SIGCHLD && (sigtrapped[SIGIDX(sig)] & ZSIG_TRAPPED))
+	trapped_signal = sig;
  
     sigfillset(&newmask);
     /* Block all signals temporarily           */

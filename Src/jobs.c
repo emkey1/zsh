@@ -1675,6 +1675,7 @@ waitforpid(pid_t pid, int wait_cmd)
     dont_queue_signals();
     child_block();		/* unblocked in signal_suspend() */
     queue_traps(wait_cmd);
+    trapped_signal = -1;
 
     /* This function should never be called with a pid that is not a
      * child of the current shell.  Consequently, if kill(0, pid)
@@ -1689,12 +1690,12 @@ waitforpid(pid_t pid, int wait_cmd)
 	    kill(pid, SIGCONT);
 
 	last_signal = -1;
-	signal_suspend(SIGCHLD, wait_cmd);
-	if (last_signal != SIGCHLD && wait_cmd && last_signal >= 0 &&
-	    (sigtrapped[last_signal] & ZSIG_TRAPPED)) {
+	if (!wait_cmd)
+	    signal_suspend(SIGCHLD, wait_cmd);
+	else if (signal_suspend_trapped() >= 0) {
 	    /* wait command interrupted, but no error: return */
 	    restore_queue_signals(q);
-	    return 128 + SIGTONUM(last_signal);
+	    return 128 + SIGTONUM(trapped_signal);
 	}
 	child_block();
     }
@@ -1721,6 +1722,7 @@ zwaitjob(int job, int wait_cmd)
     child_block();		 /* unblocked during signal_suspend() */
     queue_traps(wait_cmd);
     dont_queue_signals();
+    trapped_signal = -1;
     if (jn->procs || jn->auxprocs) { /* if any forks were done         */
 	jn->stat |= STAT_LOCKED;
 	if (jn->stat & STAT_CHANGED)
@@ -1741,13 +1743,12 @@ zwaitjob(int job, int wait_cmd)
 	while (!(errflag & ERRFLAG_ERROR) && jn->stat &&
 	       !(jn->stat & STAT_DONE) &&
 	       !(interact && (jn->stat & STAT_STOPPED))) {
-	    signal_suspend(SIGCHLD, wait_cmd);
-	    if (last_signal != SIGCHLD && wait_cmd && last_signal >= 0 &&
-		(sigtrapped[last_signal] & ZSIG_TRAPPED))
-	    {
+	    if (!wait_cmd)
+		signal_suspend(SIGCHLD, wait_cmd);
+	    else if (signal_suspend_trapped() >= 0) {
 		/* builtin wait interrupted by trapped signal */
 		restore_queue_signals(q);
-		return 128 + SIGTONUM(last_signal);
+		return 128 + SIGTONUM(trapped_signal);
 	    }
            /* Commenting this out makes ^C-ing a job started by a function
               stop the whole function again.  But I guess it will stop
@@ -2573,8 +2574,12 @@ bin_fg(char *name, char **argv, Options ops, int func)
 	} else {   /* Must be BIN_WAIT, so wait for all jobs */
 	    for (job = 0; job <= maxjob; job++)
 		if (job != thisjob && jobtab[job].stat &&
-		    !(jobtab[job].stat & STAT_NOPRINT))
+		    !(jobtab[job].stat & STAT_NOPRINT)) {
+		    /* only a trapped signal gives anything but 0 */
 		    retval = zwaitjob(job, 1);
+		    if (retval)
+			break;
+		}
 	    unqueue_signals();
 	    return retval;
 	}
@@ -2594,6 +2599,7 @@ bin_fg(char *name, char **argv, Options ops, int func)
 	    Job j;
 	    Process p;
 
+	    retval = 0;		/* the last one's status is not this one's */
 	    if (findproc(pid, &j, &p, 0)) {
 		if (j->stat & STAT_STOPPED)
 		    retval = (killjb(j, SIGCONT) != 0);
@@ -2603,6 +2609,11 @@ bin_fg(char *name, char **argv, Options ops, int func)
 		     * in which case we should return that status.
 		     */
 		    retval = waitforpid(pid, 1);
+		    if (retval) {
+			/* a trapped signal, which ends the command */
+			thisjob = ocj;
+			break;
+		    }
 		}
 		if (retval == 0) {
 		    if ((retval = getbgstatus(pid)) < 0) {
@@ -2731,8 +2742,12 @@ bin_fg(char *name, char **argv, Options ops, int func)
 	    if (func == BIN_WAIT)
 	    {
 		retval = zwaitjob(job, 1);
-		if (!retval)
-		    retval = lastval2;
+		if (retval) {
+		    thisjob = ocj;
+		    unqueue_signals();
+		    return retval;
+		}
+		retval = lastval2;
 	    }
 	    else if (func != BIN_BG) {
 		/*

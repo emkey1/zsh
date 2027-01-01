@@ -43,6 +43,8 @@ Xsignal_setmask
 Eextern mod_import_function sigset_t signal_setmask(sigset_t set);
 Eextern int signal_suspend(UNUSED(int sig),int wait_cmd);
 Eextern int last_signal;
+Eextern int trapped_signal;
+Eextern int signal_suspend_trapped(void);
 Eextern void wait_for_processes(void);
 Xzhandler
 Eextern mod_import_function void zhandler(int sig);

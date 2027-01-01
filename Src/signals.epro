@@ -22,6 +22,8 @@ extern mod_import_function sigset_t signal_unblock(sigset_t set);
 extern mod_import_function sigset_t signal_setmask(sigset_t set);
 extern int signal_suspend(UNUSED(int sig),int wait_cmd);
 extern __thread int last_signal;
+extern __thread int trapped_signal;
+extern int signal_suspend_trapped(void);
 extern void wait_for_processes(void);
 extern mod_import_function void zhandler(int sig);
 extern void killrunjobs(int from_signal);
