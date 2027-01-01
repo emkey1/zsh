@@ -598,16 +598,11 @@ static const char aok_state_script[] =
 "      __aok_fn+=( \"function ${(qq)__aok_k} {\" \"$__aok_b\" '}' )\n"
 "    fi\n"
 "  done\n"
-"  for __aok_k in \"${(@k)parameters}\"; do\n"
-"    __aok_a=$parameters[$__aok_k]\n"
-"    [[ $__aok_a == *special* ]] && continue\n"
-"    case $__aok_sh$__aok_k in (?__aok_*|?AOK_ZSH_*|0argv|0status) continue ;; esac\n"
-"    [[ $__aok_a == *hideval* ]] && __aok_hv+=( $__aok_k )\n"
-"    [[ $__aok_a == *float* ]] && continue\n"
-"    if [[ $__aok_a == *readonly* ]]; then __aok_ro+=( $__aok_k )\n"
-"    else __aok_pv+=( $__aok_k )\n"
-"    fi\n"
-"  done\n"
+/* The parameters, sorted into __aok_ro, __aok_hv and __aok_pv, and every name
+ * into __aok_pk: aok_sort_params, below, which is a builtin for as long as this
+ * script runs. As a loop here over $parameters, with a handful of commands for
+ * each of a hundred and more, it was half of what a subshell cost. */
+"  __aok_sort\n"
 /* Rule (10)'s list, and it is worth saying why it is three array expansions
  * rather than a test inside the loop above. Deciding this per parameter, with a
  * `case` of alternations, cost 2.5ms of a 7ms subshell all by itself: the loop
@@ -652,7 +647,6 @@ static const char aok_state_script[] =
 "  else\n"
 "    __aok_sp+=( path cdpath fpath manpath mailpath psvar fignore module_path )\n"
 "  fi\n"
-"  __aok_pk=( \"${(@k)parameters}\" )\n"
 "  __aok_pv+=( ${__aok_sp:*__aok_pk} )\n"
 /* A special the parent UNSET is not in $parameters at all -- there is nothing
  * to serialise, and the child, being a fresh `zsh -f`, has it back at its
@@ -1127,6 +1121,7 @@ static const char *const aok_script_words[] = {
     "emulate", "setopt", "local", "typeset", "zmodload", "print",
     "functions", "alias", "zstyle", "hash", "continue", "return", "zle",
     "builtin", "unsetopt", "unset", "set", "trap", "autoload", "disable", "bindkey",
+    "__aok_sort",
     NULL
 };
 
@@ -1238,8 +1233,109 @@ static void aok_state_armour_off(int onoaliases)
     noaliases = onoaliases;
 }
 
+/* What a parameter is, as the state wants to know it: what $parameters would say
+ * of it (paramtypestr, Modules/parameter.c), without writing that out to look
+ * through it. One to be autoloaded is "undefined" there, and nothing else. */
+static int aok_param_kind(Param pm)
+{
+    int f = pm->node.flags, kind;
+
+    if (f & PM_AUTOLOAD)
+	return 0;
+    kind = f & (PM_SPECIAL|PM_HIDEVAL|PM_READONLY);
+    if (PM_TYPE(f) == PM_EFLOAT || PM_TYPE(f) == PM_FFLOAT)
+	kind |= PM_FFLOAT;
+    return kind;
+}
+
+/* `__aok_sort', called once by the script above, in the scope that has the four
+ * arrays. In the order of the table, which is the order of $parameters. */
+static int aok_sort_params(UNUSED(char *nam), UNUSED(char **args),
+			   UNUSED(Options ops), UNUSED(int func))
+{
+    static const char *const into[4] = {
+	"__aok_pk", "__aok_hv", "__aok_ro", "__aok_pv"
+    };
+    char **names[4];
+    int count[4] = { 0, 0, 0, 0 }, i, which;
+    HashNode hn;
+    Param pm = (Param) realparamtab->getnode2(realparamtab, "ARGC");
+    /* A sh has no ARGC, and `argv' and `status' there are the script's own. */
+    int sh = !(pm && !(pm->node.flags & (PM_UNSET|PM_AUTOLOAD)) &&
+	       (pm->node.flags & PM_SPECIAL));
+
+    /* The names first: following a reference can load a module, and its
+     * parameters come into the table this is walking. */
+    for (which = 0; which < 4; which++)
+	names[which] = (char **) zhalloc((realparamtab->ct + 1) * sizeof(char *));
+    for (i = 0; i < realparamtab->hsize; i++)
+	for (hn = realparamtab->nodes[i]; hn; hn = hn->next)
+	    if (!(hn->flags & PM_UNSET))
+		names[0][count[0]++] = dupstring(hn->nam);
+    for (i = 0; i < count[0]; i++) {
+	char *name = names[0][i];
+	int kind;
+
+	pm = (Param) realparamtab->getnode2(realparamtab, name);
+	if (!pm)
+	    continue;
+	kind = aok_param_kind(pm);
+	if (!(pm->node.flags & PM_AUTOLOAD) &&
+	    (pm->node.flags & PM_NAMEREF) && pm->u.str && *pm->u.str) {
+	    /* A reference is what it refers to as well. */
+	    Param to = (Param) realparamtab->getnode(realparamtab, name);
+
+	    if (to && !(to->node.flags & PM_UNSET))
+		kind |= aok_param_kind(to);
+	}
+	if (kind & PM_SPECIAL)
+	    continue;
+	if (!strncmp(name, "__aok_", 6) || !strncmp(name, "AOK_ZSH_", 8) ||
+	    (!sh && (!strcmp(name, "argv") || !strcmp(name, "status"))))
+	    continue;
+	if (kind & PM_HIDEVAL)
+	    names[1][count[1]++] = name;
+	if (kind & PM_FFLOAT)
+	    continue;
+	which = (kind & PM_READONLY) ? 2 : 3;
+	names[which][count[which]++] = name;
+    }
+    for (which = 0; which < 4; which++) {
+	char **copy = (char **) zalloc((count[which] + 1) * sizeof(char *));
+
+	for (i = 0; i < count[which]; i++)
+	    copy[i] = ztrdup(names[which][i]);
+	copy[i] = NULL;
+	assignaparam((char *) into[which], copy, 0);
+    }
+    return 0;
+}
+
+/* The script, parsed. Kept, because a subshell in a loop parsed it again every
+ * time round, and with the options it was parsed under, which are the caller's:
+ * under others it is parsed again. */
+static Eprog aok_state_prog(void)
+{
+    static __thread Eprog prog;
+    static __thread char under[OPT_SIZE];
+
+    if (!prog || memcmp(under, opts, sizeof(under))) {
+	Eprog fresh = parse_string(dupstring(aok_state_script), 0);
+
+	if (!fresh)
+	    return NULL;
+	if (prog)
+	    freeeprog(prog);
+	prog = dupeprog(fresh, 0);
+	memcpy(under, opts, sizeof(under));
+    }
+    return prog;
+}
+
 static int aok_run_state_script(int fd)
 {
+    static __thread struct builtin sort;
+    Eprog prog;
     int saved_out, ret = 0;
     int olastval, oerrflag, otrap_state, onoerrexit, oexit_pending;
     int odebug, ozerr;
@@ -1300,7 +1396,15 @@ static int aok_run_state_script(int fd)
     aok_state_armour_on(&onoaliases);
 
     pushheap();
-    execstring(dupstring(aok_state_script), 1, 0, "aok-state");
+    memset(&sort, 0, sizeof(sort));
+    sort.node.nam = "__aok_sort";
+    sort.node.flags = BINF_ADDED;
+    sort.handlerfunc = aok_sort_params;
+    sort.maxargs = -1;
+    builtintab->addnode(builtintab, sort.node.nam, &sort);
+    if ((prog = aok_state_prog()))
+	execode(prog, 1, 0, "aok-state");
+    builtintab->removenode(builtintab, sort.node.nam);
     popheap();
 
     aok_state_armour_off(onoaliases);
