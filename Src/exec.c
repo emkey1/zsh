@@ -3339,6 +3339,74 @@ static char *aok_literal(char *s)
     return s;
 }
 
+/* AOK: S as a command gets it, or NULL if that takes more than looking up a
+ * parameter: quotes removed, and `$name', `${name}' and `$1' replaced. This
+ * shell does what a forked child would have done, so nothing that changes
+ * anything (`${x:=1}', `$((i++))', $RANDOM), and nothing that is not one word:
+ * an array, and an empty value, which is no word at all without quotes. */
+static char *aok_word(char *s)
+{
+    char *p, *q, *name, *w, *val, c;
+    Param pm;
+    int brace;
+
+    if ((w = aok_literal(s)))
+	return w;
+    if (isset(GLOBSUBST) || isset(SHWORDSPLIT) || errflag)
+	return NULL;
+    for (p = s; *p; ) {
+	if (*p != String && *p != Qstring) {
+	    if (itok(*p) && !inull(*p) && *p != Dash)
+		return NULL;
+	    p++;
+	    continue;
+	}
+	name = ++p;
+	if ((brace = (*p == Inbrace)))
+	    name = ++p;
+	if (*p >= '1' && *p <= '9') {
+	    int n = *p++ - '0';
+
+	    if (idigit(*p) || arrlen_lt(pparams, n))
+		return NULL;
+	    val = pparams[n - 1];
+	} else {
+	    if (!(*p >= 'a' && *p <= 'z') && !(*p >= 'A' && *p <= 'Z') &&
+		*p != '_')
+		return NULL;
+	    while (*p && !itok(*p) && !imeta(*p) &&
+		   (*p == '_' || ialnum(*p)))
+		p++;
+	    c = *p;
+	    *p = '\0';
+	    q = dupstring(name);
+	    *p = c;
+	    if (!(pm = (Param) paramtab->getnode(paramtab, q)) ||
+		(pm->node.flags & (PM_UNSET | PM_AUTOLOAD | PM_NAMEREF)) ||
+		((pm->node.flags & PM_SPECIAL) && strcmp(q, "HOME")) ||
+		(PM_TYPE(pm->node.flags) != PM_SCALAR &&
+		 PM_TYPE(pm->node.flags) != PM_INTEGER))
+		return NULL;
+	    val = getsparam(q);
+	}
+	if (!val || !*val)
+	    return NULL;
+	if (brace) {
+	    if (*p++ != Outbrace)
+		return NULL;
+	} else if (*p == '[' || *p == Inbrack || *p == ':')
+	    return NULL;
+    }
+    w = dupstring(s);
+    singsub(&w);
+    if (errflag) {
+	errflag &= ~ERRFLAG_ERROR;
+	return NULL;
+    }
+    untokenize(w);
+    return w;
+}
+
 /* AOK: a name in a `VAR=value command` prefix whose value the command can be
  * given as it is written: an ordinary scalar, or one of the locale's. Assigning
  * to anything else does more than put it in the environment. */
@@ -3365,7 +3433,7 @@ static int aok_plain_env_name(char *name)
  * by the shell the command then goes to. */
 static int aok_open_plain(Redir f)
 {
-    char *name = unmeta(aok_literal(f->name));
+    char *name = unmeta(aok_word(f->name));
     struct stat st;
     int flags;
 
@@ -3385,9 +3453,9 @@ static int aok_open_plain(Redir f)
 }
 
 /* AOK: can this command be started as it is, without a shell in between? If so,
- * describe it in C. ARGS are its words, expanded. Anything that takes more than
+ * describe it in C. ARGS are its words, expanded or not. Anything that takes more than
  * an exec is left to the re-launched shell: a name that is not found, a
- * redirection or an assignment with something in it still to expand. */
+ * word with something in it that aok_word does not do. */
 static int aok_direct_command(LinkList args, LinkList redir, Wordcode varspc,
 			      Eprog prog, int cflags, int use_defpath,
 			      int input, int output, struct aok_command *c)
@@ -3406,7 +3474,7 @@ static int aok_direct_command(LinkList args, LinkList redir, Wordcode varspc,
 	return 0;
     /* Literal where they have not been expanded, and where they have. */
     for (node = firstnode(args); node; incnode(node)) {
-	char *w = aok_literal((char *) getdata(node));
+	char *w = aok_word((char *) getdata(node));
 
 	if (!w)
 	    return 0;
@@ -3425,7 +3493,9 @@ static int aok_direct_command(LinkList args, LinkList redir, Wordcode varspc,
 	    WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC)
 	    return 0;
 	name = aok_literal(ecrawstr(prog, p + 1, NULL));
-	val = aok_literal(ecrawstr(prog, p + 2, NULL));
+	/* `a=1 b=$a cmd' has the new one in b. */
+	val = p == varspc ? aok_word(ecrawstr(prog, p + 2, NULL)) :
+	    aok_literal(ecrawstr(prog, p + 2, NULL));
 	if (!name || !val || !aok_plain_env_name(name))
 	    return 0;
 	addlinknode(trace, name);
@@ -3463,7 +3533,8 @@ static int aok_direct_command(LinkList args, LinkList redir, Wordcode varspc,
 	case REDIR_ERRWRITE: case REDIR_ERRWRITENOW:
 	case REDIR_ERRAPP: case REDIR_ERRAPPNOW:
 	case REDIR_READ: case REDIR_READWRITE:
-	    if (!f->name || !(path2 = aok_literal(f->name)) || !*path2)
+	    if (!f->name || !(path2 = varspc ? aok_literal(f->name) :
+			      aok_word(f->name)) || !*path2)
 		return 0;
 	    break;
 	default:
@@ -5873,6 +5944,37 @@ simple_redir_name(Eprog prog, int redir_type)
     return NULL;
 }
 
+/* AOK: PROG, a command substitution's, as a command to start with no shell in
+ * between: it is one external command and nothing else. */
+static int aok_direct_output(Eprog prog, struct aok_command *c)
+{
+    Wordcode pc = prog->prog;
+    struct execcmd_params ep;
+    struct estate st;
+    char *name;
+
+    if (prog == &dummy_eprog ||
+	wc_code(pc[0]) != WC_LIST || WC_LIST_TYPE(pc[0]) != (Z_SYNC | Z_END) ||
+	wc_code(pc[1]) != WC_SUBLIST || WC_SUBLIST_FLAGS(pc[1]) ||
+	WC_SUBLIST_TYPE(pc[1]) != WC_SUBLIST_END ||
+	wc_code(pc[2]) != WC_PIPE || WC_PIPE_TYPE(pc[2]) != WC_PIPE_END)
+	return 0;
+    /* What a subshell does besides: trace, and run these three. */
+    if (isset(XTRACE) || sigtrapped[SIGEXIT] || sigtrapped[SIGDEBUG] ||
+	sigtrapped[SIGZERR])
+	return 0;
+    st.prog = prog;
+    st.pc = pc + 3;
+    st.strs = prog->strs;
+    execcmd_analyse(&st, &ep);
+    if (ep.type != WC_SIMPLE || !ep.args || empty(ep.args))
+	return 0;
+    name = (char *) peekfirst(ep.args);
+    return !shfunctab->getnode(shfunctab, name) &&
+	!builtintab->getnode(builtintab, name) &&
+	aok_direct_command(ep.args, ep.redir, ep.varspc, prog, 0, 0, 0, 1, c);
+}
+
 /* $(...) */
 
 /**/
@@ -5939,6 +6041,8 @@ getoutput(char *cmd, int qt)
      * needed for it. */
     {
 	struct aok_spawn sp;
+	struct aok_command c;
+	int i;
 
 	aok_spawn_init(&sp);
 	sp.out_fd = pipes[1];
@@ -5951,6 +6055,12 @@ getoutput(char *cmd, int qt)
 	 * open is a reader that never goes away, so this shell's readoutput
 	 * would wait for an EOF that cannot arrive. */
 	aok_spawn_close(&sp, pipes[0]);
+	pid = -1;
+	if (aok_direct_output(prog, &c)) {
+	    pid = aok_spawn_command(&c, &sp);
+	    for (i = 0; i < c.nopened; i++)
+		zclose(c.opened[i]);
+	}
 	/* The text as parse_string above read it, which is without tokens
 	 * (ingetc passes over them): a nested `..` arrives with the marks of
 	 * the backslashes that were removed, and the child, which takes its
@@ -5963,7 +6073,8 @@ getoutput(char *cmd, int qt)
 		    *dst++ = *src;
 	    *dst = '\0';
 	}
-	pid = aok_spawn_subshell(cmd, &sp);
+	if (pid == -1)
+	    pid = aok_spawn_subshell(cmd, &sp);
     }
     if ((cmdoutpid = pid) == -1) {
 	zerr("subshell failed: %e", errno);
