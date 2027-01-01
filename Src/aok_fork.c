@@ -2842,6 +2842,18 @@ static void aok_spawn_prepare(void **fa, void **attr, struct aok_spawn *sp,
 	    flags |= NLIBC_SPAWN_SETSIGMASK;
 	}
 	posix_spawnattr_setflags(attr, flags);
+#ifdef HAVE_GETRLIMIT
+	/* What `limit' and `ulimit' set is for the children of this shell, and
+	 * zfork() has a forked child set it (setlimits). */
+	{
+	    int i;
+
+	    for (i = 0; i < RLIM_NLIMITS; i++)
+		if (limits[i].rlim_cur != current_limits[i].rlim_cur ||
+		    limits[i].rlim_max != current_limits[i].rlim_max)
+		    posix_spawnattr_setrlimit_np(attr, i, &limits[i]);
+	}
+#endif
     }
 }
 

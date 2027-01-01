@@ -1134,6 +1134,7 @@ dotrapargs(int sig, int *sigtr, void *sigfn)
     int olastval = lastval;
     int isfunc;
     int traperr, new_trap_state, new_trap_return;
+    int aok_more = aok_more_after;
 
     /* if signal is being ignored or the trap function		      *
      * is NULL, then return					      *
@@ -1174,6 +1175,7 @@ dotrapargs(int sig, int *sigtr, void *sigfn)
     /* execsave will save the old trap_return and trap_state */
     execsave();
     breaks = retflag = 0;
+    aok_more_after = 1;		/* AOK: what the trap interrupted */
     traplocallevel = locallevel;
     runhookdef(BEFORETRAPHOOK, NULL);
     if (*sigtr & ZSIG_FUNC) {
@@ -1225,6 +1227,7 @@ dotrapargs(int sig, int *sigtr, void *sigfn)
     new_trap_return = trap_return;
 
     execrestore();
+    aok_more_after = aok_more;
     zcontext_restore();
 
     if (new_trap_state == TRAP_STATE_FORCE_RETURN &&

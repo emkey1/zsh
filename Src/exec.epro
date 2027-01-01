@@ -34,6 +34,7 @@ extern mod_import_function int zsetlimit(int limnum,char*nam);
 extern mod_import_function int setlimits(char*nam);
 #endif /* HAVE_GETRLIMIT */
 extern __thread int list_pipe;
+extern __thread int aok_more_after;
 extern __thread int simple_pline;
 extern mod_import_function char*findcmd(char*arg0,int docopy,int default_path);
 extern int iscom(char*s);

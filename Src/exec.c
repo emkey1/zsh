@@ -354,6 +354,21 @@ static __thread int aok_pipeio_pending;
  * builtin write-error test. */
 static __thread int aok_relaunch_cmd_pending;
 
+/* Whether a trap is to run in this shell once its command has ended, so that
+ * the command cannot take the shell's place: ZERR, and DEBUG where it comes
+ * after. These two stay set in a subshell, and a re-launched one has them
+ * counted as inherited, so that `( /bin/false )` ran no ZERR trap. Not for the
+ * one command a shell was re-launched to run: its trap is the spawner's, and a
+ * shell that forked for it would do the same again in the next. */
+static int aok_trap_after(int relaunch_cmd)
+{
+    if (relaunch_cmd || intrap)
+	return 0;
+    return (sigtrapped[SIGZERR] && !(sigtrapped[SIGZERR] & ZSIG_IGNORED)) ||
+	(sigtrapped[SIGDEBUG] && !(sigtrapped[SIGDEBUG] & ZSIG_IGNORED) &&
+	 !isset(DEBUGBEFORECMD));
+}
+
 static int aok_pipeio_claim(int *relaunch_cmd)
 {
     int bits = aok_pipeio_pending;
@@ -689,6 +704,32 @@ static __thread struct timespec list_pipe_start;
 static __thread int nowait, pline_level = 0;
 static __thread int list_pipe_child = 0, list_pipe_job;
 static __thread char list_pipe_text[JOBTEXTSIZE];
+
+/* AOK: whether the shell has more to do after the command it is running,
+ * before it is back at the command line: the rest of a function or a list, the
+ * next round of a loop, the body of an `if' whose condition this is.
+ *
+ * ^Z on a command inside a function makes zsh fork, so that the copy can carry
+ * on with the rest when the job is continued (see above). There is no fork
+ * here. But where there is no rest the copy would have nothing to do, and the
+ * stopped command can be a job like any other: `f() { vi $1 }'. Where there is
+ * a rest the command goes on, and the shell says why. */
+/**/
+__thread int aok_more_after;
+
+/* Run one of execfuncs: after a command in a loop or a `try' there is more. */
+static int
+aok_execfunc(wordcode type, Estate state, int do_exec)
+{
+    int more = aok_more_after, ret;
+
+    if (type == WC_FOR || type == WC_SELECT || type == WC_WHILE ||
+	type == WC_REPEAT || type == WC_TRY)
+	aok_more_after = 1;
+    ret = (execfuncs[type - WC_CURSH])(state, do_exec);
+    aok_more_after = more;
+    return ret;
+}
 
 /* execute a current shell command */
 
@@ -1618,7 +1659,7 @@ execsimple(Estate state)
 	else if (code == WC_FUNCDEF)
 	    lv = execfuncdef(state, NULL);
 	else
-	    lv = (execfuncs[code - WC_CURSH])(state, 0);
+	    lv = aok_execfunc(code, state, 0);
 	restore_queue_signals(q);
     }
 
@@ -1653,6 +1694,7 @@ execlist(Estate state, int dont_change_job, int exiting)
      * noerrexit here if the sublist is not of type END.
      */
     int oldnoerrexit = noerrexit;
+    int aok_old_more = aok_more_after;
 
     queue_signals();
 
@@ -1716,6 +1758,9 @@ execlist(Estate state, int dont_change_job, int exiting)
 
 	ltype = WC_LIST_TYPE(code);
 	csp = cmdsp;
+	/* Nothing counts after a command typed at the prompt: what is left of
+	 * that line is dropped when its command is suspended. */
+	aok_more_after = pline_level && (aok_old_more || !(ltype & Z_END));
 
 	if (!IN_EVAL_TRAP() && !ineval) {
 	    /*
@@ -1830,6 +1875,8 @@ execlist(Estate state, int dont_change_job, int exiting)
 	    /* suppress errexit for commands before && and || and after ! */
 	    if (isandor || isnot)
 		noerrexit |= NOERREXIT_EXIT | NOERREXIT_RETURN;
+	    if (pline_level)
+		aok_more_after = aok_old_more || !(ltype & Z_END) || isandor;
 	    switch (WC_SUBLIST_TYPE(code)) {
 	    case WC_SUBLIST_END:
 		/* End of sublist; just execute, ignoring status. */
@@ -1983,6 +2030,7 @@ sublist_done:
 	code = *state->pc++;
     }
     this_noerrexit = 0;
+    aok_more_after = aok_old_more;
     pline_level = old_pline_level;
     list_pipe = old_list_pipe;
     list_pipe_job = old_list_pipe_job;
@@ -2209,6 +2257,64 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 		    ((jn->stat & STAT_STOPPED) ||
 		     (list_pipe_job && pline_level &&
 		      (jobtab[list_pipe_job].stat & STAT_STOPPED)))) {
+		    /* AOK: see aok_more_after. The enclosing commands are left
+		     * as they are where a copy has been made of the shell. */
+		    if ((jn->stat & STAT_STOPPED) && !list_pipe &&
+			!aok_more_after && hasprocs(newjob) &&
+			!(newjob != list_pipe_job && list_pipe_job &&
+			  hasprocs(list_pipe_job))) {
+			int job = newjob, this = thisjob;
+
+			/* It becomes the job of the command typed at the
+			 * prompt, whose own has no process in it. */
+			if (list_pipe_job && list_pipe_job != newjob &&
+			    (jobtab[list_pipe_job].stat & STAT_INUSE)) {
+			    struct job tmp = jobtab[list_pipe_job];
+
+			    job = list_pipe_job;
+			    jobtab[job] = *jn;
+			    *jn = tmp;
+			    if (!jobtab[job].filelist) {
+				jobtab[job].filelist = jn->filelist;
+				jn->filelist = NULL;
+			    }
+			    deletejob(jn, 0);
+			    if (curjob == newjob)
+				curjob = job;
+			    if (prevjob == newjob)
+				prevjob = job;
+			}
+			jobtab[job].stat &= ~(STAT_DONE | STAT_NOPRINT);
+			jobtab[job].stat |= STAT_CHANGED | STAT_LOCKED | STAT_INUSE;
+			if (curjob != job) {
+			    prevjob = curjob;
+			    curjob = job;
+			}
+			thisjob = job;
+			printjob(jobtab + job, !!isset(LONGLISTJOBS), 1);
+			thisjob = this;
+			errflag |= ERRFLAG_ERROR;
+			breaks = loops;
+			break;
+		    }
+		    /* One further out than that, in which it stopped. */
+		    if (!(jn->stat & STAT_STOPPED) && !list_pipe)
+			break;
+		    zleentry(ZLE_CMD_TRASH);
+		    fprintf(stderr,
+			    "zsh: job can't be suspended, as more follows it\n");
+		    fflush(stderr);
+		    /* As `fg' does it. Unlocked, or the loop above would not
+		     * wait for it again: the rest went on beside the command,
+		     * with the status of a stopped one. */
+		    makerunning(jn);
+		    jn->stat &= ~STAT_LOCKED;
+		    if (jn->gleader)
+			attachtty(jn->gleader);
+		    killjb(jn, SIGCONT);
+		    thisjob = newjob;
+		    continue;
+#if 0 /* AOK: zsh's own way, which needs a fork */
 		    pid_t pid = 0;
 		    int synch[2];
 		    struct timespec bgtime;
@@ -2303,6 +2409,7 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 			}
 			break;
 		    }
+#endif
 		}
 		else if (subsh && jn->stat & STAT_STOPPED) {
 		    if (thisjob == newjob)
@@ -3480,10 +3587,6 @@ static int aok_direct_command(LinkList args, LinkList redir, Wordcode varspc,
 	    return 0;
 	addlinknode(words, w);
     }
-#ifdef HAVE_GETRLIMIT
-    if (memcmp(limits, current_limits, sizeof(limits)))
-	return 0;
-#endif
 
     for (p = varspc; p && wc_code(ac = *p) == WC_ASSIGN; p += 3) {
 	char *name, *val;
@@ -4705,6 +4808,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
 	     (!is_cursh && (last1 != 1 ||
 			    nsigtrapped > aok_inherited_ntraps ||
 			    sigtrapped[SIGEXIT] ||
+			    aok_trap_after(aok_relaunch_cmd) ||
 			    havefiles() || fdtable_flocks)))) {
 	    /* AOK: DOUBLE EVALUATION lives here, and this is the mitigation.
 	     *
@@ -5261,7 +5365,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
 		 */
 		lastval =  execautofn_basic(state, do_exec);
 	    } else
-		lastval = (execfuncs[type - WC_CURSH])(state, do_exec);
+		lastval = aok_execfunc(type, state, do_exec);
 	    restore_queue_signals(q);
 	} else if (is_builtin || is_shfunc) {
 	    LinkList restorelist = 0, removelist = 0;

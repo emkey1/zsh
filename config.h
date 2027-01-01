@@ -531,16 +531,16 @@
 /* #undef HAVE_RLIMIT_KQUEUES */
 
 /* Define to 1 if RLIMIT_LOCKS is present (whether or not as a macro). */
-/* #undef HAVE_RLIMIT_LOCKS */
+#define HAVE_RLIMIT_LOCKS 1
 
 /* Define to 1 if RLIMIT_MEMLOCK is present (whether or not as a macro). */
 #define HAVE_RLIMIT_MEMLOCK 1
 
 /* Define to 1 if RLIMIT_MSGQUEUE is present (whether or not as a macro). */
-/* #undef HAVE_RLIMIT_MSGQUEUE */
+#define HAVE_RLIMIT_MSGQUEUE 1
 
 /* Define to 1 if RLIMIT_NICE is present (whether or not as a macro). */
-/* #undef HAVE_RLIMIT_NICE */
+#define HAVE_RLIMIT_NICE 1
 
 /* Define to 1 if RLIMIT_NOFILE is present (whether or not as a macro). */
 #define HAVE_RLIMIT_NOFILE 1
@@ -570,16 +570,16 @@
 #define HAVE_RLIMIT_RSS 1
 
 /* Define to 1 if RLIMIT_RTPRIO is present (whether or not as a macro). */
-/* #undef HAVE_RLIMIT_RTPRIO */
+#define HAVE_RLIMIT_RTPRIO 1
 
 /* Define to 1 if RLIMIT_RTTIME is present (whether or not as a macro). */
-/* #undef HAVE_RLIMIT_RTTIME */
+#define HAVE_RLIMIT_RTTIME 1
 
 /* Define to 1 if RLIMIT_SBSIZE is present (whether or not as a macro). */
 /* #undef HAVE_RLIMIT_SBSIZE */
 
 /* Define to 1 if RLIMIT_SIGPENDING is present (whether or not as a macro). */
-/* #undef HAVE_RLIMIT_SIGPENDING */
+#define HAVE_RLIMIT_SIGPENDING 1
 
 /* Define to 1 if RLIMIT_SWAP is present (whether or not as a macro). */
 /* #undef HAVE_RLIMIT_SWAP */
@@ -1154,7 +1154,7 @@
 #define REALPATH_ACCEPTS_NULL 1
 
 /* Define to 1 if RLIMIT_RSS and RLIMIT_AS both exist and are equal. */
-#define RLIMIT_RSS_IS_AS 1
+/* #undef RLIMIT_RSS_IS_AS */
 
 /* Define to 1 if RLIMIT_VMEM and RLIMIT_AS both exist and are equal. */
 /* #undef RLIMIT_VMEM_IS_AS */

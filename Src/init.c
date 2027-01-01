@@ -1649,6 +1649,7 @@ source(char *s)
     int otrap_return = trap_return, otrap_state = trap_state;
     struct funcstack fstack;
     enum source_return ret = SOURCE_OK;
+    int aok_more = aok_more_after;
 
     /* AOK: a re-launched subshell's state arrives on an inherited descriptor
      * rather than at a path, so that nothing has to be written to the
@@ -1712,6 +1713,7 @@ source(char *s)
     fstack.prev = funcstack;
     fstack.tp = FS_SOURCE;
     funcstack = &fstack;
+    aok_more_after = 1;		/* AOK: the rest of the file */
 
     if (prog) {
 	pushheap();
@@ -1738,6 +1740,7 @@ source(char *s)
 	    break;
 	}
     }
+    aok_more_after = aok_more;
     funcstack = funcstack->prev;
     sourcelevel--;
 

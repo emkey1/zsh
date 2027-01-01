@@ -555,7 +555,9 @@ execif(Estate state, int do_exec)
     Wordcode end, next;
     wordcode code = state->pc[-1];
     int olderrexit, s = 0, run = 0;
+    int aok_more = aok_more_after;	/* AOK: after the condition there is */
 
+    aok_more_after = 1;
     olderrexit = noerrexit;
     end = state->pc + WC_IF_SKIP(code);
 
@@ -582,6 +584,7 @@ execif(Estate state, int do_exec)
 	state->pc = next;
     }
     noerrexit = olderrexit;
+    aok_more_after = aok_more;
 
     if (run) {
 	cmdpush(run == 2 ? CS_ELSE : (s ? CS_ELIFTHEN : CS_IFTHEN));
