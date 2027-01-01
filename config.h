@@ -1083,7 +1083,7 @@
 /* #undef OFF_T_IS_64_BIT */
 
 /* Define to be the name of the operating system. */
-#define OSTYPE "darwin25.5.0"
+#define OSTYPE "linux-gnu"
 
 /* Define to the address where bug reports for this package should be sent. */
 #define PACKAGE_BUGREPORT ""
@@ -1221,7 +1221,7 @@
 /* #undef USE_STACK_ALLOCATION */
 
 /* Define to be a string corresponding the vendor of the machine. */
-#define VENDOR "apple"
+#define VENDOR "unknown"
 
 /* Define if your should include sys/stream.h and sys/ptem.h. */
 /* #undef WINSIZE_IN_PTEM */

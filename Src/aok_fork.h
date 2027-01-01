@@ -41,6 +41,10 @@
 
 /* Everything the forked child would have done to itself between fork and
  * running, described in advance because a spawn has no such moment. */
+/* The function path for a shell that has not been given one, from
+ * kernel/zsh_glue.c or from the shell that started this one. */
+#define AOK_VAR_FPATH "AOK_ZSH_FPATH"
+
 struct aok_spawn {
     int in_fd;			/* dup2 onto 0, or -1 */
     int out_fd;			/* dup2 onto 1, or -1 */
@@ -54,6 +58,23 @@ struct aok_spawn {
      * spawn must not count it a second time. Only the execpline site can know
      * this, because only it is handed the construct's own type. */
     int subsh_counted;
+    int tty_fd;			/* the terminal the child's group gets, or -1 */
+};
+
+/* An external command that needs no shell in between: see aok_direct_command in
+ * exec.c, which decides that and fills this in, and aok_spawn_command. */
+#define AOK_MAX_REDIR 16
+struct aok_command {
+    char *path;			/* what to run; not metafied, nor are the next two */
+    char **argv;
+    char **envp;
+    struct {
+	int fd;			/* this one becomes `from', or is closed if -1 */
+	int from;
+    } redir[AOK_MAX_REDIR];	/* in order */
+    int nredir;
+    int opened[AOK_MAX_REDIR];	/* this shell's, to close when it has started */
+    int nopened;
 };
 
 /* params.c: this shell's parameters are a sh's or ksh's, and making them so. */
@@ -63,6 +84,7 @@ void aok_become_sh_params(void);
 void aok_spawn_init(struct aok_spawn *sp);
 void aok_spawn_close(struct aok_spawn *sp, int fd);
 pid_t aok_spawn_subshell(char *cmdtext, struct aok_spawn *sp);
+pid_t aok_spawn_command(struct aok_command *c, struct aok_spawn *sp);
 char *aok_quote_words(LinkList args);
 
 /* Child side, called from init_misc before the -c string is parsed. */

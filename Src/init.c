@@ -1295,6 +1295,18 @@ setupvals(char *cmd, char *runscript, char *zsh_name)
     createbuiltintable();   /* create hash table for builtin commands  */
     createnameddirtable();  /* create hash table for named directories */
     createparamtable();     /* create parameter hash table             */
+    /* AOK: see aok_zsh_set_fpath in kernel/zsh_glue.c. */
+    {
+	char *list = getsparam(AOK_VAR_FPATH);
+
+	if (list) {
+	    if (*list && !getenv("FPATH")) {
+		freearray(fpath);
+		fpath = colonsplit(list, 0);
+	    }
+	    unsetparam(AOK_VAR_FPATH);
+	}
+    }
 
     condtab = NULL;
     wrappers = NULL;

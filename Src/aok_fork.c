@@ -146,6 +146,9 @@ static __thread char *aok_pending_cmdtext;
 #define AOK_VAR_UNDERSCORE "AOK_ZSH_UNDERSCORE"
 static __thread char *aok_pending_underscore;
 
+/* The line number for the child being spawned, set like the two above. */
+static __thread zlong aok_pending_lineno;
+
 /* The last line the state emits. The child checks for it and complains on the
  * REAL stderr if it is missing.
  *
@@ -386,7 +389,10 @@ __thread zlong aok_random_draws = 0;
  *     readonly, so the child hit `typeset -g -r ZFTP_SESSION=default` for a
  *     parameter it already had, the source aborted at that line, and every
  *     subshell of a zftp-using shell failed with "subshell state did not
- *     finish". The guard is emitted by concatenation -- `print -rn` for the
+ *     finish". The guard asks whether the child's is readonly already, not
+ *     whether it exists: an EXPORTED readonly parameter has arrived with the
+ *     environment, writable, and skipping it left it so. The guard is
+ *     emitted by concatenation -- `print -rn` for the
  *     test, then zsh's own `typeset -p` for the declaration -- rather than by
  *     rewriting typeset's output, so the declaration stays exactly what zsh
  *     would have written. Note it CANNOT be built with `$(typeset -p ...)`:
@@ -732,7 +738,7 @@ static const char aok_state_script[] =
 "  fi\n"
 "  hash -dL\n"
 "  for __aok_k in \"${(@)__aok_ro}\"; do\n"
-"    print -rn -- \"(( \\${+parameters[$__aok_k]} )) || \"\n"
+"    print -rn -- \"[[ \\${parameters[$__aok_k]-} == *readonly* ]] || \"\n"
 "    typeset -p -- $__aok_k\n"
 "  done\n"
 "  (( $#__aok_hv )) && print -r -- \"typeset -g -H -- ${(@q)__aok_hv}\"\n"
@@ -1237,7 +1243,7 @@ static int aok_run_state_script(int fd)
     int saved_out, ret = 0;
     int olastval, oerrflag, otrap_state, onoerrexit, oexit_pending;
     int odebug, ozerr;
-    int onoaliases;
+    int onoaliases, oxtrace;
 
     fflush(stdout);
     if ((saved_out = dup(1)) < 0)
@@ -1283,6 +1289,13 @@ static int aok_run_state_script(int fd)
     sigtrapped[SIGDEBUG] |= ZSIG_IGNORED;
     sigtrapped[SIGZERR] |= ZSIG_IGNORED;
 
+    /* Nor traced. `emulate -L` leaves xtrace alone, so under `set -x` every
+     * subshell printed some seven hundred lines of this script on the user's
+     * stderr. The child is told about the option by aok_emit_epilogue, which
+     * runs after this has put it back. */
+    oxtrace = opts[XTRACE];
+    opts[XTRACE] = 0;
+
     /* The parent-proofing described above. */
     aok_state_armour_on(&onoaliases);
 
@@ -1291,6 +1304,7 @@ static int aok_run_state_script(int fd)
     popheap();
 
     aok_state_armour_off(onoaliases);
+    opts[XTRACE] = oxtrace;
 
     fflush(stdout);
 
@@ -2301,6 +2315,7 @@ void aok_spawn_init(struct aok_spawn *sp)
     sp->in_fd = -1;
     sp->out_fd = -1;
     sp->pgid = -1;
+    sp->tty_fd = -1;
     sp->nclose = 0;
 }
 
@@ -2393,12 +2408,17 @@ static char *aok_inherit_string(zlong subshell, int flags)
      * rather than with OPTIND because, unlike OPTIND, there is no parameter to
      * write it into: it is a bare int in builtin.c. Read now rather than with
      * the rest of the specials because doshfunc zeroes it on entry to a
-     * function and the state script is one. */
-    len = (size_t) snprintf(s, cap, "%s=%lld/%lld/%lld/%d,%d/%lld,%lld/%u,%lld/",
+     * function and the state script is one.
+     *
+     * After it, the line the command is on. The child parses the command afresh
+     * and would count from 1: an error in `( ... )` or $( ... ) on line 40 of a
+     * script was reported on line 1 or 2, and $LINENO in it said the same. */
+    len = (size_t) snprintf(s, cap, "%s=%lld/%lld/%lld/%d,%d,%lld/%lld,%lld/%u,%lld/",
 			    AOK_VAR_INHERIT,
 			    (long long) lastpid, (long long) ppid,
 			    (long long) subshell,
 			    aok_child_bits(flags), optcind,
+			    (long long) aok_pending_lineno,
 			    (long long) shtimer.tv_sec,
 			    (long long) shtimer.tv_nsec,
 			    aok_random_seed, (long long) aok_random_draws);
@@ -2409,11 +2429,23 @@ static char *aok_inherit_string(zlong subshell, int flags)
     return s;
 }
 
-/* The child's environment: this shell's, plus the four AOK_ZSH_* entries, and
+/* The line the child should count from, for the text it is handed: the one this
+ * shell is on, less one when the text is a printed `(` or `{`, whose body the
+ * printer puts on the line after. */
+static zlong aok_text_lineno(const char *text)
+{
+    zlong line = lineno;
+
+    if ((text[0] == '(' || text[0] == '{') && text[1] == '\n')
+	line--;
+    return line > 0 ? line : 0;
+}
+
+/* The child's environment: this shell's, plus the AOK_ZSH_* entries, and
  * with any stale copy of them removed.
  *
- * The strings are BORROWED from environ except the four appended ones, so the
- * vector is freed with free() and only those four with it. Nothing has to
+ * The strings are BORROWED from environ except the six appended last, so the
+ * vector is freed with free() and only those six with it. Nothing has to
  * outlive the spawn: the shim packs argv and envp into flat buffers before the
  * child starts. */
 static char **aok_relaunch_env(int state_fd, zlong subshell, int flags,
@@ -2427,7 +2459,7 @@ static char **aok_relaunch_env(int state_fd, zlong subshell, int flags,
     src = environ;
     for (n = 0; src && src[n]; n++)
 	;
-    vec = (char **) zalloc((n + 7) * sizeof(char *));
+    vec = (char **) zalloc((n + 8) * sizeof(char *));
     if (!vec)
 	return NULL;
 
@@ -2437,16 +2469,21 @@ static char **aok_relaunch_env(int state_fd, zlong subshell, int flags,
 	    !strncmp(src[i], AOK_VAR_LASTVAL "=", sizeof(AOK_VAR_LASTVAL)) ||
 	    !strncmp(src[i], AOK_VAR_HISTFILE "=", sizeof(AOK_VAR_HISTFILE)) ||
 	    !strncmp(src[i], AOK_VAR_SH "=", sizeof(AOK_VAR_SH)) ||
+	    !strncmp(src[i], AOK_VAR_FPATH "=", sizeof(AOK_VAR_FPATH)) ||
 	    !strncmp(src[i], AOK_VAR_INHERIT "=", sizeof(AOK_VAR_INHERIT)))
 	    continue;
 	vec[j++] = src[i];
     }
     /* Not one of AOK_VAR_INHERIT's bits: those are for the child this shell
      * starts and no other, and a child that a checkpoint brings back has its
-     * environment and is not that. A literal, so not one of the five that
+     * environment and is not that. A literal, so not one of the six that
      * aok_relaunch_env_free frees. */
     if (aok_sh_params)
 	vec[j++] = AOK_VAR_SH "=1";
+    /* The state says it too. This is for kernel/zsh_glue.c, which would
+     * search the directories for it first. */
+    vec[j++] = unmetafy(tricat(AOK_VAR_FPATH "=", "", zjoin(fpath, ':', 1)),
+			NULL);
     /* Always present, empty when this shell has no history, so that
      * aok_relaunch_env_free can go on finding its own entries by counting back
      * from the end of the vector. */
@@ -2489,7 +2526,8 @@ static void aok_relaunch_env_free(char **vec)
 	return;
     for (n = 0; vec[n]; n++)
 	;
-    if (n >= 5) {
+    if (n >= 6) {
+	zsfree(vec[n - 6]);
 	zsfree(vec[n - 1]);
 	zsfree(vec[n - 2]);
 	zsfree(vec[n - 3]);
@@ -2649,89 +2687,48 @@ void aok_write_state(int fd, int flags)
     unqueue_traps();
 }
 
-/* Spawn a re-launched zsh running CMDTEXT with this shell's state.
- *
- * Returns the child's pid, or -1. Never returns 0 -- which is what lets every
- * caller keep zsh's own parent-side bookkeeping (addproc, cmdoutpid,
- * procsubstpid, the job table) exactly as the fork version had it. */
-pid_t aok_spawn_subshell(char *cmdtext, struct aok_spawn *sp)
+/* What a child does to itself between fork and running, for a spawn to do on its
+ * behalf: its descriptors, its process group and its signals. C is the command
+ * it becomes, NULL for a shell; KEEP is a pipe of the caller's that it deals
+ * with itself, or NULL. */
+static void aok_spawn_prepare(void **fa, void **attr, struct aok_spawn *sp,
+			      struct aok_command *c, int *keep)
 {
-    char *argv[7], *cmd, **envp, *histfile;
-    void *fa = NULL, *attr = NULL;
-    int statepipe[2], err, i;
-    pid_t pid;
+    int statepipe[2] = { keep ? keep[0] : -1, keep ? keep[1] : -1 };
+    int i;
 
-    if (!cmdtext) {
-	errno = ENOSYS;
-	return (pid_t) -1;
-    }
-
-    /* A fork asked for while this shell is serialising a previous one is the
-     * infinite regress described above aok_run_state_script, and it ends as
-     * SIGBUS with the app's whole address space. One failed command is the
-     * better answer, and the caller already knows how to report a fork that
-     * did not happen. */
-    /* And the mirror image of it: a fork asked for while this shell is
-     * SOURCING a state is the same regress seen from the other end, and it is
-     * the one that actually killed the app, because each level of it is a new
-     * shell on a new thread and no per-shell flag can see the tower. The state
-     * is builtins and definitions from end to end and never legitimately
-     * forks, so this cannot refuse anything the state meant to do. */
-    if (aok_serialising || aok_sourcing_state) {
-	errno = ENOSYS;
-	return (pid_t) -1;
-    }
-
-    /* argv is not metafied. zsh keeps strings with the high bit set as
-     * Meta+(c^32) internally, and handing that straight to the kernel would
-     * put mojibake in the child's command line for any non-ASCII word. */
-    cmd = ztrdup(cmdtext);
-    unmetafy(cmd, NULL);
-
-    if (pipe(statepipe) < 0) {
-	zsfree(cmd);
-	return (pid_t) -1;
-    }
-    /* Out of the way of the shell's own low descriptors, and recorded in
-     * zsh's fdtable so nothing else claims them. */
-    statepipe[0] = movefd(statepipe[0]);
-    statepipe[1] = movefd(statepipe[1]);
-    if (statepipe[0] < 0 || statepipe[1] < 0) {
-	zclose(statepipe[0]);
-	zclose(statepipe[1]);
-	zsfree(cmd);
-	return (pid_t) -1;
-    }
-
-    if (posix_spawn_file_actions_init(&fa) != 0) {
-	zclose(statepipe[0]);
-	zclose(statepipe[1]);
-	zsfree(cmd);
-	return (pid_t) -1;
-    }
-    /* The write end must not survive into the child: it would keep the state
-     * pipe open against the child's own read, which never sees EOF. The
-     * mirror-image of the `yes | head -1` lesson from bash's port. */
-    posix_spawn_file_actions_addclose(&fa, statepipe[1]);
+    /* The terminal, before the command can touch it: a full-screen program sets
+     * it up first thing and is stopped for doing so from the background, and
+     * attachtty in the parent comes after it has started. */
+    if (sp->tty_fd >= 0)
+	posix_spawn_file_actions_addtcsetpgrp_np(fa, sp->tty_fd);
 
     /* A backgrounded job with no job control reads from /dev/null rather than
      * the terminal -- entersubsh does exactly this for ESUB_ASYNC. Without it,
      * `cmd &` competes with the interactive shell for keystrokes. */
     if (sp->stdin_null)
-	posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDWR, 0);
+	posix_spawn_file_actions_addopen(fa, 0, "/dev/null", O_RDWR, 0);
     if (sp->in_fd >= 0) {
-	posix_spawn_file_actions_adddup2(&fa, sp->in_fd, 0);
+	posix_spawn_file_actions_adddup2(fa, sp->in_fd, 0);
 	if (sp->in_fd != 0)
-	    posix_spawn_file_actions_addclose(&fa, sp->in_fd);
+	    posix_spawn_file_actions_addclose(fa, sp->in_fd);
     }
     if (sp->out_fd >= 0) {
-	posix_spawn_file_actions_adddup2(&fa, sp->out_fd, 1);
+	posix_spawn_file_actions_adddup2(fa, sp->out_fd, 1);
 	if (sp->out_fd != 1)
-	    posix_spawn_file_actions_addclose(&fa, sp->out_fd);
+	    posix_spawn_file_actions_addclose(fa, sp->out_fd);
+    }
+    /* A command's own redirections, over the pipeline's. */
+    for (i = 0; c && i < c->nredir; i++) {
+	if (c->redir[i].from >= 0)
+	    posix_spawn_file_actions_adddup2(fa, c->redir[i].from,
+					     c->redir[i].fd);
+	else
+	    posix_spawn_file_actions_addclose(fa, c->redir[i].fd);
     }
     for (i = 0; i < sp->nclose; i++)
 	if (sp->close_fds[i] >= 0 && sp->close_fds[i] != statepipe[0])
-	    posix_spawn_file_actions_addclose(&fa, sp->close_fds[i]);
+	    posix_spawn_file_actions_addclose(fa, sp->close_fds[i]);
     /* And the descriptors that are this shell's own: the script, the terminal,
      * what `f > log` put aside for as long as f runs. A forked child closes
      * them on its way to an exec (closem in entersubsh and execute); they are
@@ -2749,7 +2746,7 @@ pid_t aok_spawn_subshell(char *cmdtext, struct aok_spawn *sp)
 	for (j = 0; j < sp->nclose && sp->close_fds[j] != i; j++)
 	    ;
 	if (j == sp->nclose)
-	    posix_spawn_file_actions_addclose(&fa, i);
+	    posix_spawn_file_actions_addclose(fa, i);
     }
 
     /* The process group, and the job-control dispositions.
@@ -2763,13 +2760,13 @@ pid_t aok_spawn_subshell(char *cmdtext, struct aok_spawn *sp)
      * bash: exec resets handlers but PRESERVES SIG_IGN, an interactive shell
      * ignores all three for itself, and without this every job it started
      * ignored them too and ^Z did nothing at all. */
-    if (posix_spawnattr_init(&attr) == 0) {
+    if (posix_spawnattr_init(attr) == 0) {
 	short flags = 0;
 	sigset_t dfl;
 
 	if (sp->pgid >= 0) {
 	    flags |= NLIBC_SPAWN_SETPGROUP;
-	    posix_spawnattr_setpgroup(&attr, sp->pgid);
+	    posix_spawnattr_setpgroup(attr, sp->pgid);
 	}
 	flags |= NLIBC_SPAWN_SETSIGDEF;
 	sigemptyset(&dfl);
@@ -2830,9 +2827,124 @@ pid_t aok_spawn_subshell(char *cmdtext, struct aok_spawn *sp)
 		sigaddset(&dfl, sig);
 	    }
 	}
-	posix_spawnattr_setsigdefault(&attr, &dfl);
-	posix_spawnattr_setflags(&attr, flags);
+	posix_spawnattr_setsigdefault(attr, &dfl);
+	/* What a forked child unblocks before it execs. A re-launched shell
+	 * does that for itself. */
+	if (c) {
+	    sigset_t mask;
+
+	    sigprocmask(SIG_BLOCK, NULL, &mask);
+	    sigdelset(&mask, SIGCHLD);
+#ifdef SIGWINCH
+	    sigdelset(&mask, SIGWINCH);
+#endif
+	    posix_spawnattr_setsigmask(attr, &mask);
+	    flags |= NLIBC_SPAWN_SETSIGMASK;
+	}
+	posix_spawnattr_setflags(attr, flags);
     }
+}
+
+/* Start an external command with no shell in between, which is what it has on
+ * Linux, where the forked child BECOMES the command. A re-launched shell cannot:
+ * a native program's exec starts the command as a child and waits for it
+ * (nlibc_exec_standin, kernel/native_libc), so $PPID in the command was not this
+ * shell, a signal it sent there missed the trap it was meant for, and every
+ * command cost a second shell and the writing of this one's whole state.
+ *
+ * Returns the pid, or -1 with nothing started, and the caller then goes the
+ * long way: that is who says "permission denied", and who runs a script without
+ * a #! line. */
+pid_t aok_spawn_command(struct aok_command *c, struct aok_spawn *sp)
+{
+    void *fa = NULL, *attr = NULL;
+    pid_t pid;
+    int err;
+
+    if (aok_serialising || aok_sourcing_state)
+	return (pid_t) -1;
+    if (posix_spawn_file_actions_init(&fa) != 0)
+	return (pid_t) -1;
+    aok_spawn_prepare(&fa, &attr, sp, c, NULL);
+    err = attr ? posix_spawn(&pid, c->path, &fa, &attr, c->argv, c->envp) :
+	ENOMEM;
+    if (attr)
+	posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    if (err) {
+	errno = err;
+	return (pid_t) -1;
+    }
+    return pid;
+}
+
+/* Spawn a re-launched zsh running CMDTEXT with this shell's state.
+ *
+ * Returns the child's pid, or -1. Never returns 0 -- which is what lets every
+ * caller keep zsh's own parent-side bookkeeping (addproc, cmdoutpid,
+ * procsubstpid, the job table) exactly as the fork version had it. */
+pid_t aok_spawn_subshell(char *cmdtext, struct aok_spawn *sp)
+{
+    char *argv[7], *cmd, **envp, *histfile;
+    void *fa = NULL, *attr = NULL;
+    int statepipe[2], err;
+    pid_t pid;
+
+    if (!cmdtext) {
+	errno = ENOSYS;
+	return (pid_t) -1;
+    }
+
+    /* A fork asked for while this shell is serialising a previous one is the
+     * infinite regress described above aok_run_state_script, and it ends as
+     * SIGBUS with the app's whole address space. One failed command is the
+     * better answer, and the caller already knows how to report a fork that
+     * did not happen. */
+    /* And the mirror image of it: a fork asked for while this shell is
+     * SOURCING a state is the same regress seen from the other end, and it is
+     * the one that actually killed the app, because each level of it is a new
+     * shell on a new thread and no per-shell flag can see the tower. The state
+     * is builtins and definitions from end to end and never legitimately
+     * forks, so this cannot refuse anything the state meant to do. */
+    if (aok_serialising || aok_sourcing_state) {
+	errno = ENOSYS;
+	return (pid_t) -1;
+    }
+
+    /* argv is not metafied. zsh keeps strings with the high bit set as
+     * Meta+(c^32) internally, and handing that straight to the kernel would
+     * put mojibake in the child's command line for any non-ASCII word. */
+    cmd = ztrdup(cmdtext);
+    unmetafy(cmd, NULL);
+    aok_pending_lineno = aok_text_lineno(cmdtext);
+
+    if (pipe(statepipe) < 0) {
+	zsfree(cmd);
+	return (pid_t) -1;
+    }
+    /* Out of the way of the shell's own low descriptors, and recorded in
+     * zsh's fdtable so nothing else claims them. */
+    statepipe[0] = movefd(statepipe[0]);
+    statepipe[1] = movefd(statepipe[1]);
+    if (statepipe[0] < 0 || statepipe[1] < 0) {
+	zclose(statepipe[0]);
+	zclose(statepipe[1]);
+	zsfree(cmd);
+	return (pid_t) -1;
+    }
+
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+	zclose(statepipe[0]);
+	zclose(statepipe[1]);
+	zsfree(cmd);
+	return (pid_t) -1;
+    }
+    /* The write end must not survive into the child: it would keep the state
+     * pipe open against the child's own read, which never sees EOF. The
+     * mirror-image of the `yes | head -1` lesson from bash's port. */
+    posix_spawn_file_actions_addclose(&fa, statepipe[1]);
+
+    aok_spawn_prepare(&fa, &attr, sp, NULL, statepipe);
 
     argv[0] = "zsh";
     /* -f: no startup files. The state IS the startup, and reading
@@ -3033,10 +3145,14 @@ __thread int aok_async_ign_subsh;
  * the way out. */
 static __thread int aok_inherit_optcind;
 
+/* The line to count from, held for the command the state precedes; -1 when none
+ * was handed over. See aok_inherit_string. */
+static __thread zlong aok_inherit_lineno = -1;
+
 static char *aok_adopt_inherit(int validated)
 {
     char *raw, *value, *end, *pipes = NULL;
-    long long bang, parent, subshell, cbits, coptcind, shsec, shnsec, rdraws;
+    long long bang, parent, subshell, cbits, coptcind, cline, shsec, shnsec, rdraws;
     unsigned long long rseed;
 
     raw = getsparam(AOK_VAR_INHERIT);
@@ -3069,9 +3185,15 @@ static char *aok_adopt_inherit(int validated)
     raw = end + 1;
     errno = 0;
     coptcind = strtoll(raw, &end, 10);
+    if (end == raw || *end != ',' || errno != 0)
+	goto done;
+    raw = end + 1;
+    errno = 0;
+    cline = strtoll(raw, &end, 10);
     if (end == raw || *end != '/' || errno != 0)
 	goto done;
-    if (bang < 0 || parent < 0 || subshell < 0 || cbits < 0 || coptcind < 0)
+    if (bang < 0 || parent < 0 || subshell < 0 || cbits < 0 || coptcind < 0 ||
+	cline < 0)
 	goto done;
 
     /* shtimer, as the two halves of the timespec. Installed rather than
@@ -3111,6 +3233,7 @@ static char *aok_adopt_inherit(int validated)
 	aok_async_ign_subsh = 1;
     }
     aok_inherit_optcind = (int) coptcind;
+    aok_inherit_lineno = (zlong) cline;
     shtimer.tv_sec = (time_t) shsec;
     shtimer.tv_nsec = (long) shnsec;
     /* Rebuild libc's generator by replaying the parent's draws. Exact, because
@@ -3244,7 +3367,7 @@ char *aok_child_command(char *cmd)
 
 void aok_child_init(void)
 {
-    char *fdstr, *lastvalstr, *pipes, *end, *histfile = NULL;
+    char *fdstr, *lastvalstr, *pipes, *end, *histfile = NULL, *source_name;
     int fd, devnull, saved_err = -1, incmd, onoaliases;
     long v;
     enum source_return ret = SOURCE_OK;
@@ -3360,7 +3483,12 @@ void aok_child_init(void)
      * emitted after it -- and one that forked took the app down. */
     aok_state_armour_on(&onoaliases);
     aok_sourcing_state++;
-    ret = source("(aok subshell state)");
+    /* Under the shell's own name: it is what the functions in the state are then
+     * said to come from, `whence -v` and $functions_source, and it is right for
+     * all but those of a startup file. */
+    source_name = ztrdup(argzero ? argzero : "zsh");
+    ret = source(source_name);
+    zsfree(source_name);
     aok_sourcing_state--;
     aok_state_armour_off(onoaliases);
     intrap--;
@@ -3399,6 +3527,10 @@ void aok_child_init(void)
 	settrap(SIGQUIT, NULL, 0);
     }
     optcind = aok_inherit_optcind;
+    if (aok_inherit_lineno >= 0) {
+	lineno = aok_inherit_lineno;
+	aok_inherit_lineno = -1;
+    }
     aok_inherited_ntraps = nsigtrapped;
     aok_relaunch_incmd = incmd;
 

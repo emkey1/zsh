@@ -28,8 +28,9 @@
  */
 
 #include "zsh.mdh"
-#include "exec.pro"
+/* Before the prototypes, one of which has a type of its own in it. */
 #include "aok_fork.h"
+#include "exec.pro"
 
 /* Flags for last argument of addvars */
 
@@ -3321,6 +3322,239 @@ static void execcmd_getargs(LinkList preargs, LinkList args, int expand)
     }
 }
 
+/* AOK: S as it reads with its quotes removed, on the heap, or NULL if there is
+ * anything in it to expand. Quoting leaves tokens of its own behind, so
+ * has_token() says yes to `"$HOME"' and to `"a b"' alike; and a dash is one
+ * wherever it is, for the sake of `[a-z]', whose bracket is another. */
+static char *aok_literal(char *s)
+{
+    char *p;
+
+    for (p = s; *p; p++)
+	if (itok(*p) && !inull(*p) && *p != Dash)
+	    return NULL;
+    s = dupstring(s);
+    remnulargs(s);
+    untokenize(s);
+    return s;
+}
+
+/* AOK: a name in a `VAR=value command` prefix whose value the command can be
+ * given as it is written: an ordinary scalar, or one of the locale's. Assigning
+ * to anything else does more than put it in the environment. */
+static int aok_plain_env_name(char *name)
+{
+    Param pm;
+
+    if (!isident(name) || strchr(name, '[') || !strcmp(name, "STTY") ||
+	!strcmp(name, "ARGV0"))
+	return 0;
+    if (!(pm = (Param) paramtab->getnode(paramtab, name)))
+	return 1;
+    if (PM_TYPE(pm->node.flags) != PM_SCALAR ||
+	(pm->node.flags & (PM_READONLY | PM_LEFT | PM_RIGHT_B | PM_RIGHT_Z |
+			   PM_LOWER | PM_UPPER | PM_TIED | PM_UNIQUE)))
+	return 0;
+    return !(pm->node.flags & PM_SPECIAL) || !strcmp(name, "LANG") ||
+	!strncmp(name, "LC_", 3) || !strcmp(name, "TERM");
+}
+
+/* AOK: open what a redirection names, for aok_direct_command: -1 if that is not
+ * simple. This shell opens it, where a forked child would, so nothing that can
+ * keep it waiting, which a fifo does. What fails is tried again, and reported,
+ * by the shell the command then goes to. */
+static int aok_open_plain(Redir f)
+{
+    char *name = unmeta(aok_literal(f->name));
+    struct stat st;
+    int flags;
+
+    if (stat(name, &st) == 0 && !S_ISREG(st.st_mode) &&
+	strcmp(name, "/dev/null"))
+	return -1;
+    if (f->type == REDIR_READ)
+	flags = O_RDONLY;
+    else if (f->type == REDIR_READWRITE)
+	flags = O_RDWR | O_CREAT;
+    else if (!isset(CLOBBER) && !IS_CLOBBER_REDIR(f->type))
+	return -1;
+    else
+	flags = O_WRONLY | O_CREAT |
+	    (IS_APPEND_REDIR(f->type) ? O_APPEND : O_TRUNC);
+    return movefd(open(name, flags | O_NOCTTY, 0666));
+}
+
+/* AOK: can this command be started as it is, without a shell in between? If so,
+ * describe it in C. ARGS are its words, expanded. Anything that takes more than
+ * an exec is left to the re-launched shell: a name that is not found, a
+ * redirection or an assignment with something in it still to expand. */
+static int aok_direct_command(LinkList args, LinkList redir, Wordcode varspc,
+			      Eprog prog, int cflags, int use_defpath,
+			      int input, int output, struct aok_command *c)
+{
+    LinkNode node;
+    LinkList env = newlinklist(), words = newlinklist(), trace = newlinklist();
+    Wordcode p;
+    wordcode ac;
+    char *cmd, *path, *path2, **e, *under;
+    int n, i, seen = (input ? 1 : 0) | (output ? 2 : 0);
+
+    memset(c, 0, sizeof(*c));
+    if (!args || empty(args) || !isset(EXECOPT) ||
+	(cflags & BINF_CLEARENV) || fdtable_flocks ||
+	STTYval || zgetenv("ARGV0"))
+	return 0;
+    /* Literal where they have not been expanded, and where they have. */
+    for (node = firstnode(args); node; incnode(node)) {
+	char *w = aok_literal((char *) getdata(node));
+
+	if (!w)
+	    return 0;
+	addlinknode(words, w);
+    }
+#ifdef HAVE_GETRLIMIT
+    if (memcmp(limits, current_limits, sizeof(limits)))
+	return 0;
+#endif
+
+    for (p = varspc; p && wc_code(ac = *p) == WC_ASSIGN; p += 3) {
+	char *name, *val;
+	LinkNode old;
+
+	if (WC_ASSIGN_TYPE(ac) != WC_ASSIGN_SCALAR ||
+	    WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC)
+	    return 0;
+	name = aok_literal(ecrawstr(prog, p + 1, NULL));
+	val = aok_literal(ecrawstr(prog, p + 2, NULL));
+	if (!name || !val || !aok_plain_env_name(name))
+	    return 0;
+	addlinknode(trace, name);
+	addlinknode(trace, val);
+	/* The last one counts. */
+	name = dyncat(name, "=");
+	for (old = firstnode(env); old; incnode(old))
+	    if (!strncmp((char *) getdata(old), name, strlen(name))) {
+		uremnode(env, old);
+		break;
+	    }
+	addlinknode(env, unmetafy(dyncat(name, val), NULL));
+    }
+
+    cmd = (char *) peekfirst(words);
+    if (!*cmd || !(path = findcmd(cmd, 1, use_defpath)))
+	return 0;
+
+    /* The redirections last, since they are the part with an effect. */
+    for (node = redir ? firstnode(redir) : NULL; node; incnode(node)) {
+	Redir f = (Redir) getdata(node);
+
+	if (f->varid || f->fd1 < 0 || f->fd1 > 9)
+	    return 0;
+	switch (f->type) {
+	case REDIR_CLOSE:
+	    break;
+	case REDIR_MERGEIN:
+	case REDIR_MERGEOUT:
+	    if (!f->name || !idigit(f->name[0]) || f->name[1])
+		return 0;
+	    break;
+	case REDIR_WRITE: case REDIR_WRITENOW:
+	case REDIR_APP: case REDIR_APPNOW:
+	case REDIR_ERRWRITE: case REDIR_ERRWRITENOW:
+	case REDIR_ERRAPP: case REDIR_ERRAPPNOW:
+	case REDIR_READ: case REDIR_READWRITE:
+	    if (!f->name || !(path2 = aok_literal(f->name)) || !*path2)
+		return 0;
+	    break;
+	default:
+	    return 0;
+	}
+	/* A second one for the same descriptor is a multio. */
+	i = 1 << f->fd1;
+	if (IS_ERROR_REDIR(f->type))
+	    i |= 1 << 2;
+	if (seen & i)
+	    return 0;
+	seen |= i;
+	if (c->nredir > AOK_MAX_REDIR - 2)
+	    return 0;
+	c->nredir += 2;
+    }
+    c->nredir = 0;
+    for (node = redir ? firstnode(redir) : NULL; node; incnode(node)) {
+	Redir f = (Redir) getdata(node);
+	int from = -1;
+
+	if (f->type == REDIR_MERGEIN || f->type == REDIR_MERGEOUT)
+	    from = f->name[0] - '0';
+	else if (f->type != REDIR_CLOSE) {
+	    if ((from = aok_open_plain(f)) < 0) {
+		while (c->nopened)
+		    zclose(c->opened[--c->nopened]);
+		return 0;
+	    }
+	    c->opened[c->nopened++] = from;
+	}
+	c->redir[c->nredir].fd = f->fd1;
+	c->redir[c->nredir++].from = from;
+	if (IS_ERROR_REDIR(f->type)) {
+	    c->redir[c->nredir].fd = 2;
+	    c->redir[c->nredir++].from = from;
+	}
+    }
+
+    c->argv = (char **) zhalloc((countlinknodes(words) + 1) * sizeof(char *));
+    for (n = 0, node = firstnode(words); node; incnode(node))
+	c->argv[n++] = (char *) getdata(node);
+    c->argv[n] = NULL;
+    if (cflags & BINF_DASH)
+	c->argv[0] = dyncat("-", c->argv[0]);
+    /* As addvars and makecline do for an exec. */
+    if (isset(XTRACE)) {
+	if (!doneps4)
+	    printprompt4();
+	for (node = firstnode(trace); node; incnode(node)) {
+	    fprintf(xtrerr, "%s=", (char *) getdata(node));
+	    incnode(node);
+	    quotedzputs((char *) getdata(node), xtrerr);
+	    fputc(' ', xtrerr);
+	}
+	for (i = 0; i < n; i++) {
+	    if (i)
+		fputc(' ', xtrerr);
+	    quotedzputs(c->argv[i], xtrerr);
+	}
+	fputc('\n', xtrerr);
+	fflush(xtrerr);
+    }
+    for (i = 0; i < n; i++)
+	unmetafy(c->argv[i], NULL);
+
+    /* $_ for the command is its own path, as zexecve puts it. */
+    under = *path == '/' ? dyncat("_=", path) :
+	zhtricat("_=", pwd, dyncat("/", path));
+    addlinknode(env, unmetafy(under, NULL));
+    c->path = unmetafy(path, NULL);
+    for (n = 0, e = environ; e && *e; e++)
+	n++;
+    c->envp = (char **) zhalloc((n + countlinknodes(env) + 1) * sizeof(char *));
+    for (n = 0, e = environ; e && *e; e++) {
+	for (node = firstnode(env); node; incnode(node)) {
+	    char *v = (char *) getdata(node);
+	    size_t len = strchr(v, '=') - v + 1;
+
+	    if (!strncmp(*e, v, len))
+		break;
+	}
+	if (!node)
+	    c->envp[n++] = *e;
+    }
+    for (node = firstnode(env); node; incnode(node))
+	c->envp[n++] = (char *) getdata(node);
+    c->envp[n] = NULL;
+    return 1;
+}
+
 /* AOK: initialise a spawn description that joins an existing process group. */
 static void sp_pgid_join(struct aok_spawn *sp, pid_t pgid)
 {
@@ -3332,7 +3566,8 @@ static void sp_pgid_join(struct aok_spawn *sp, pid_t pgid)
 static int
 execcmd_fork(Estate state, int how, int type, Wordcode varspc,
 	     LinkList *filelistp, char *text, char *aoktext, int input,
-	     int output, int oautocont, int close_if_forked, int aok_pipeio)
+	     int output, int oautocont, int close_if_forked, int aok_pipeio,
+	     struct aok_command *direct)
 {
     pid_t pid;
     struct entersubsh_ret esret;
@@ -3384,6 +3619,8 @@ execcmd_fork(Estate state, int how, int type, Wordcode varspc,
 	    aok_spawn_init(&sp);
 	    sp.pgid = 0;
 	    newleader = 1;
+	    if (!(how & Z_ASYNC) && jobbing && interact)
+		sp.tty_fd = SHTTY;
 	}
     } else {
 	aok_spawn_init(&sp);
@@ -3432,7 +3669,23 @@ execcmd_fork(Estate state, int how, int type, Wordcode varspc,
 	sprintf(buf, "%d", aok_pipeio);
 	setenv(AOK_VAR_PIPEIO, buf, 1);
     }
-    pid = aok_spawn_subshell(aoktext, &sp);
+    pid = -1;
+    if (direct) {
+	int i;
+
+	pid = aok_spawn_command(direct, &sp);
+	for (i = 0; i < direct->nopened; i++)
+	    zclose(direct->opened[i]);
+    }
+    if (pid == -1) {
+	/* Not twice, if the attempt above has traced it. */
+	int oxtrace = opts[XTRACE];
+
+	if (direct)
+	    opts[XTRACE] = 0;
+	pid = aok_spawn_subshell(aoktext, &sp);
+	opts[XTRACE] = oxtrace;
+    }
     if (aok_pipeio)
 	unsetenv(AOK_VAR_PIPEIO);
     if (pid == -1) {
@@ -3510,6 +3763,9 @@ execcmd_exec(Estate state, Execcmd_params eparams,
      * command the re-launch was handed. Both taken at entry; see the note
      * above AOK_VAR_PIPEIO and aok_pipeio_claim below. */
     int aok_pipeio_mine, aok_relaunch_cmd;
+    /* AOK: the command, when no shell is needed to start it. */
+    struct aok_command aok_cmd;
+    int aok_direct = 0;
     /* AOK: this frame's save[], for a checkpoint. See aok_redir_top. */
     struct aok_redir_frame aok_frame;
     int is_shfunc = 0, is_builtin = 0, is_exec = 0, use_defpath = 0;
@@ -3669,9 +3925,20 @@ execcmd_exec(Estate state, Execcmd_params eparams,
 	 * the text here is faithful rather than approximate. That is not true at
 	 * the second call site; see the note there. */
 	aoktext = getpermtext(state->prog, eparams->beg, 0);
+	/* The words are not expanded here, so a command that is only words, and
+	 * is a program. Not a background job with no job control, which starts
+	 * with INT and QUIT ignored: that takes the shell. */
+	aok_direct = type == WC_SIMPLE && !aok_pipeio &&
+	    args && nonempty(args) &&
+	    (!(how & Z_ASYNC) || isset(MONITOR)) &&
+	    !shfunctab->getnode(shfunctab, (char *) peekfirst(args)) &&
+	    !builtintab->getnode(builtintab, (char *) peekfirst(args)) &&
+	    aok_direct_command(args, redir, varspc, state->prog, 0, 0,
+			       input, output, &aok_cmd);
 	switch (execcmd_fork(state, how, type, varspc, &filelist,
 			     text, aoktext, input, output, oautocont,
-			     close_if_forked, aok_pipeio)) {
+			     close_if_forked, aok_pipeio,
+			     aok_direct ? &aok_cmd : NULL)) {
 	case -1:
 	    goto fatal;
 	case 0:
@@ -4450,8 +4717,22 @@ execcmd_exec(Estate state, Execcmd_params eparams,
 		 * that NOMATCH stays the parent's error, reported before the
 		 * spawn, exactly as an unforked shell reports it. */
 		globlist(args, 0);
-		if (!errflag) {
+		/* A pattern that matches nothing, or is not one, is an error in
+		 * the child: the command fails and the shell goes on. Here it
+		 * ended the script, where the next line should have run. */
+		if (errflag == ERRFLAG_ERROR) {
+		    errflag = 0;
+		    aoktext = dupstring("builtin exit 1");
+		} else if (!errflag) {
+		    aok_direct = type == WC_SIMPLE && !is_cursh && !aok_pipeio &&
+			aok_direct_command(args, redir, varspc, state->prog,
+					   cflags, use_defpath, input, output,
+					   &aok_cmd);
 		    aoktext = aok_quote_words(args);
+		    if (use_defpath)
+			aoktext = dyncat("builtin command -p -- ", aoktext);
+		    if (cflags & BINF_DASH)
+			aoktext = dyncat("- ", aoktext);
 		    if (aok_vtext)
 			aoktext = dyncat(aok_vtext, aoktext);
 		    if (aok_rtext)
@@ -4468,7 +4749,8 @@ execcmd_exec(Estate state, Execcmd_params eparams,
 		text = dupstring(getjobtext(state->prog, eparams->beg));
 	    switch (execcmd_fork(state, how, type, varspc, &filelist,
 				 text, aoktext, input, output, oautocont,
-				 close_if_forked, aok_pipeio)) {
+				 close_if_forked, aok_pipeio,
+				 aok_direct ? &aok_cmd : NULL)) {
 	    case -1:
 		goto fatal;
 	    case 0:
@@ -5156,7 +5438,9 @@ execcmd_exec(Estate state, Execcmd_params eparams,
 		restore_params(restorelist, removelist);
 
 	} else {
-	    if (!subsh) {
+	    /* AOK: nor is a shell that was re-launched as a subshell done as one
+	     * that counted: a command it became was told a level too few. */
+	    if (!subsh && !zsh_subshell) {
 	        /* for either implicit or explicit "exec", decrease $SHLVL
 		 * as we're now done as a shell */
 		if (!forked)
@@ -5667,6 +5951,18 @@ getoutput(char *cmd, int qt)
 	 * open is a reader that never goes away, so this shell's readoutput
 	 * would wait for an EOF that cannot arrive. */
 	aok_spawn_close(&sp, pipes[0]);
+	/* The text as parse_string above read it, which is without tokens
+	 * (ingetc passes over them): a nested `..` arrives with the marks of
+	 * the backslashes that were removed, and the child, which takes its
+	 * command from argv, printed them. */
+	{
+	    char *src, *dst;
+
+	    for (src = dst = cmd = dupstring(cmd); *src; src++)
+		if (!itok(*src))
+		    *dst++ = *src;
+	    *dst = '\0';
+	}
 	pid = aok_spawn_subshell(cmd, &sp);
     }
     if ((cmdoutpid = pid) == -1) {

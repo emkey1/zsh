@@ -1070,7 +1070,13 @@ createparamtable(void)
 #else
     setsparam("CPUTYPE", ztrdup_metafy("unknown"));
 #endif
+    /* AOK: the guest's machine, as CPUTYPE above. The configured one is the
+     * host's, whatever the guest is. */
+#ifdef HAVE_UNAME
+    setsparam("MACHTYPE", ztrdup(getsparam("CPUTYPE")));
+#else
     setsparam("MACHTYPE", ztrdup_metafy(MACHTYPE));
+#endif
     setsparam("OSTYPE", ztrdup_metafy(OSTYPE));
     setsparam("TTY", ztrdup_metafy(ttystrname));
     setsparam("VENDOR", ztrdup_metafy(VENDOR));
